@@ -34,7 +34,7 @@ diff --git a/libavformat/dvdisodec.c b/libavformat/dvdisodec.c
 new file mode 100644
 --- /dev/null
 +++ b/libavformat/dvdisodec.c
-@@ -0,0 +1,796 @@
+@@ -0,0 +1,862 @@
 +/*
 + * DVD-Video demuxer for ISO images, without libdvdread/libdvdnav
 + *
@@ -64,6 +64,7 @@ new file mode 100644
 + */
 +
 +#include "libavcodec/ac3_parser.h"
++#include "libavutil/avstring.h"
 +#include "libavutil/channel_layout.h"
 +#include "libavutil/intreadwrite.h"
 +#include "libavutil/mem.h"
@@ -618,6 +619,70 @@ new file mode 100644
 +        c->prev_pts[i] = AV_NOPTS_VALUE;
 +}
 +
++/* Returns the entry of an ISO 9660 directory named name or name;1,
++ * NULL unless found in the probe data. */
++static const uint8_t *dvd_probe_iso_entry(const AVProbeData *p, const uint8_t *dir,
++                                          const char *name, int is_dir)
++{
++    int64_t pos = (int64_t)AV_RL32(dir + 2) * DVD_SECTOR;
++    int64_t end = FFMIN(pos + AV_RL32(dir + 10), p->buf_size);
++    int len = strlen(name);
++
++    while (pos + 34 <= end) {
++        const uint8_t *r = p->buf + pos;
++        int64_t sector_end = (pos / DVD_SECTOR + 1) * DVD_SECTOR;
++
++        /* records do not cross sectors, zeros pad the rest of one */
++        if (!r[0]) {
++            pos = sector_end;
++            continue;
++        }
++        if (r[0] < 34 || 33 + r[32] > r[0] || pos + r[0] > FFMIN(sector_end, end))
++            return NULL;
++        if (!!(r[25] & 2) == is_dir &&
++            (r[32] == len || (r[32] == len + 2 && !memcmp(r + 33 + len, ";1", 2))) &&
++            !av_strncasecmp((const char *)r + 33, name, len))
++            return r;
++        pos += r[0];
++    }
++    return NULL;
++}
++
++static int dvd_read_probe(const AVProbeData *p)
++{
++    const uint8_t *pvd = NULL, *dir;
++    int udf = 0;
++
++    /* the volume recognition of disc_io.c: an ISO 9660 primary volume descriptor
++     * in sector 16, or a UDF one anywhere in the sequence */
++    for (int i = 16; i < 32 && (i + 1) * DVD_SECTOR <= p->buf_size; i++) {
++        const uint8_t *vd = p->buf + i * DVD_SECTOR;
++
++        if (i == 16 && vd[0] == 1 && !memcmp(vd + 1, "CD001", 5) && vd[6] == 1 && vd[156] >= 34)
++            pvd = vd;
++        udf |= !memcmp(vd + 1, "NSR02", 5) || !memcmp(vd + 1, "NSR03", 5);
++    }
++    if (!pvd && !udf)
++        return 0;
++
++    /* disc_io.c reads the ISO 9660 tree if it has a VIDEO_TS directory, else the UDF one;
++     * ISO 9660 directories usually precede the files, so this decides early */
++    if (pvd && (dir = dvd_probe_iso_entry(p, pvd + 156, "VIDEO_TS", 1)))
++        return dvd_probe_iso_entry(p, dir, "VIDEO_TS.IFO", 0) ||
++               dvd_probe_iso_entry(p, dir, "VIDEO_TS.BUP", 0) ? AVPROBE_SCORE_MAX : 0;
++
++    /* else the VMGI_MAT of VIDEO_TS.IFO or its backup, as the UDF tree holds them;
++     * the title search pointer table must lie within the IFO */
++    for (int64_t pos = 16 * DVD_SECTOR; pos + 0xC8 <= p->buf_size; pos += DVD_SECTOR) {
++        const uint8_t *mat = p->buf + pos;
++        uint32_t tt_srpt = AV_RB32(mat + 0xC4);
++
++        if (!memcmp(mat, "DVDVIDEO-VMG", 12) && tt_srpt && tt_srpt <= AV_RB32(mat + 0x1C))
++            return AVPROBE_SCORE_MAX;
++    }
++    return 0;
++}
++
 +static int dvd_read_header(AVFormatContext *s)
 +{
 +    DVDISOContext *c = s->priv_data;
@@ -826,6 +891,7 @@ new file mode 100644
 +                      AVFMT_NO_BYTE_SEEK | AVFMT_NOGENSEARCH | AVFMT_NOBINSEARCH,
 +    .priv_data_size = sizeof(DVDISOContext),
 +    .flags_internal = FF_INFMT_FLAG_INIT_CLEANUP,
++    .read_probe     = dvd_read_probe,
 +    .read_header    = dvd_read_header,
 +    .read_packet    = dvd_read_packet,
 +    .read_seek      = dvd_read_seek,
