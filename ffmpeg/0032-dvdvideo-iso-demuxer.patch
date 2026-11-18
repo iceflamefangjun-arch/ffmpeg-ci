@@ -34,7 +34,7 @@ diff --git a/libavformat/dvdisodec.c b/libavformat/dvdisodec.c
 new file mode 100644
 --- /dev/null
 +++ b/libavformat/dvdisodec.c
-@@ -0,0 +1,862 @@
+@@ -0,0 +1,869 @@
 +/*
 + * DVD-Video demuxer for ISO images, without libdvdread/libdvdnav
 + *
@@ -90,6 +90,7 @@ new file mode 100644
 +    uint32_t last_sector;
 +    uint16_t vob_id;
 +    uint8_t  cell_id;
++    uint8_t  interleaved;       /* other cells' VOBUs lie within its sectors */
 +    int64_t  start;             /* title time of the cell start */
 +} DVDCell;
 +
@@ -281,6 +282,7 @@ new file mode 100644
 +            .last_sector = AV_RB32(e + 20),
 +            .vob_id      = AV_RB16(id),
 +            .cell_id     = id[3],
++            .interleaved = e[0] & 0x04,
 +            .start       = c->duration,
 +        };
 +        cell_start[n] = c->duration;
@@ -598,6 +600,9 @@ new file mode 100644
 +    c->mpeg_ctx->ctx_flags           |= AVFMTCTX_UNSEEKABLE;
 +    c->mpeg_ctx->probesize            = 0;
 +    c->mpeg_ctx->max_analyze_duration = 0;
++    /* a probe sees only the first video PES, which GOP user data can fill before the picture;
++     * the IFO gives the codec of streams[0] */
++    c->mpeg_ctx->video_codec_id       = s->streams[0]->codecpar->codec_id;
 +    c->mpeg_ctx->interrupt_callback   = s->interrupt_callback;
 +    c->mpeg_ctx->pb                   = &c->mpeg_pb.pub;
 +    c->mpeg_ctx->io_open              = NULL;
@@ -790,13 +795,15 @@ new file mode 100644
 +
 +#define DVD_VOBU(c, i) AV_RB32((c)->vobus + 4 + 4 * (i))
 +
-+/* Returns 1 with the VOBU's start PTM if lba is a VOBU of the cell (and not of another angle). */
++/* Returns 1 with the VOBU's start PTM if lba is a VOBU of the cell. NAV cell IDs can disagree with
++ * the IFO's on re-authored discs, so only interleaved cells, whose sectors hold other cells, use them. */
 +static int dvd_vobu_ptm(AVFormatContext *s, const DVDCell *cell, uint32_t lba, int64_t *ptm)
 +{
 +    uint8_t nav[DVD_SECTOR];
 +    int ret = dvd_read_nav(s, lba, nav);
 +
-+    if (ret <= 0 || AV_RB16(NAV_DSI(nav) + 0x18) != cell->vob_id || NAV_DSI(nav)[0x1B] != cell->cell_id)
++    if (ret <= 0 || (cell->interleaved && (AV_RB16(NAV_DSI(nav) + 0x18) != cell->vob_id ||
++                                          NAV_DSI(nav)[0x1B] != cell->cell_id)))
 +        return ret < 0 ? ret : 0;
 +    *ptm = AV_RB32(NAV_PCI(nav) + 0x0C);
 +    return 1;
@@ -819,7 +826,7 @@ new file mode 100644
 +        lo++;
 +    for (hi = lo; hi < c->nb_vobus && DVD_VOBU(c, hi) <= cell->last_vobu; hi++);
 +    hi--;
-+    /* VOBUs of other angles are skipped forward */
++    /* VOBUs of other interleaved cells are skipped forward */
 +    while (lo <= hi) {
 +        int mid = lo + (hi - lo) / 2, j;
 +        for (j = mid; j <= hi; j++)
