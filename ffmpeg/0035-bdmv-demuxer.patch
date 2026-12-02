@@ -1,0 +1,1002 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: shplayer <shplayer@local>
+Date: Wed, 2 Dec 2026 00:00:00 +0800
+Subject: [PATCH] bdmv demuxer: Blu-ray playlists on one timeline
+
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -3614,6 +3614,8 @@ av1_demuxer_select="av1_frame_merge_bsf av1_parser"
+ avi_demuxer_select="riffdec exif"
+ avi_muxer_select="riffenc"
+ avif_muxer_select="mov_muxer"
++bdmv_demuxer_deps="libbluray"
++bdmv_demuxer_select="mpegts_demuxer"
+ caf_demuxer_select="iso_media"
+ caf_muxer_select="iso_media"
+ dash_muxer_select="mp4_muxer"
+diff --git a/libavformat/Makefile b/libavformat/Makefile
+--- a/libavformat/Makefile
++++ b/libavformat/Makefile
+@@ -161,6 +161,7 @@ OBJS-$(CONFIG_AVS2_MUXER)                += rawenc.o
+ OBJS-$(CONFIG_AVS3_DEMUXER)              += avs3dec.o rawdec.o
+ OBJS-$(CONFIG_AVS3_MUXER)                += rawenc.o
+ OBJS-$(CONFIG_AV3A_DEMUXER)              += av3adec.o
++OBJS-$(CONFIG_BDMV_DEMUXER)              += bdmvdec.o bluray_custom_fs.o lrucache.o
+ OBJS-$(CONFIG_BETHSOFTVID_DEMUXER)       += bethsoftvid.o
+ OBJS-$(CONFIG_BFI_DEMUXER)               += bfi.o
+ OBJS-$(CONFIG_BINK_DEMUXER)              += bink.o
+diff --git a/libavformat/allformats.c b/libavformat/allformats.c
+--- a/libavformat/allformats.c
++++ b/libavformat/allformats.c
+@@ -99,6 +99,7 @@ extern const FFInputFormat  ff_avs2_demuxer;
+ extern const FFOutputFormat ff_avs2_muxer;
+ extern const FFInputFormat  ff_avs3_demuxer;
+ extern const FFOutputFormat ff_avs3_muxer;
++extern const FFInputFormat  ff_bdmv_demuxer;
+ extern const FFInputFormat  ff_bethsoftvid_demuxer;
+ extern const FFInputFormat  ff_bfi_demuxer;
+ extern const FFInputFormat  ff_bintext_demuxer;
+diff --git a/libavformat/bdmvdec.c b/libavformat/bdmvdec.c
+new file mode 100644
+--- /dev/null
++++ b/libavformat/bdmvdec.c
+@@ -0,0 +1,826 @@
++/*
++ * Blu-ray Disc Movie (BDMV) demuxer
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/*
++ * Plays one playlist of a Blu-ray disc image or BDMV directory, without menus. libbluray
++ * reads the playlist's clips as one byte stream and an MPEG-TS sub-demuxer parses it.
++ * The streams come from the STN tables of all play items, matched by PID; timestamps are
++ * mapped from each clip's PTS to the playlist time, found by the packet's byte position,
++ * so the timeline is continuous across clips. Seeking goes through the clips' EP maps.
++ */
++
++#include <libbluray/bluray.h>
++
++#include "libavutil/avstring.h"
++#include "libavutil/channel_layout.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/time.h"
++
++#include "avformat.h"
++#include "avio_internal.h"
++#include "bluray_custom_fs.h"
++#include "demux.h"
++#include "internal.h"
++#include "url.h"
++
++#define BDMV_TIME_BASE          90000
++#define BDMV_SOURCE_PACKET      192
++#define BDMV_TP_EXTRA_HEADER    4       /* in front of the TS packet in a source packet */
++#define BDMV_TS_BUFFER          (32 * 6144)
++/* covers several PAT/PMT repetitions; mpegts treats 0 as unlimited */
++#define BDMV_TS_PROBESIZE       (1 << 20)
++#define BDMV_MIN_TITLE_SECONDS  180
++#define BDMV_TITLE_TRIES        3
++
++/* errors players map to their own messages; read_header reads the first data, which tells
++ * encrypted discs */
++#define AVERROR_BDMV_NOT_BLURAY FFERRTAG('B','D','N','B')
++#define AVERROR_BDMV_ENCRYPTED  FFERRTAG('B','D','E','N')
++#define AVERROR_BDMV_NO_TITLE   FFERRTAG('B','D','N','T')
++
++typedef struct BDMVClip {
++    int64_t pos;                /* byte offset in the title stream */
++    int64_t start, end;         /* playlist time range, which libbluray keeps right over a PTS wrap */
++    int64_t in;                 /* clip PTS at start */
++} BDMVClip;
++
++typedef struct BDMVContext {
++    const AVClass *class;
++    int opt_playlist;
++
++    BLURAY *bd;
++    fs_access *access;
++    BDMVClip *clips;
++    int nb_clips;
++    uint8_t *stn;               /* nb_clips x nb_streams, the play item lists the stream */
++    int64_t duration;
++
++    AVFormatContext *ts;
++    FFIOContext ts_pb;
++    int *ts_map;                /* output stream of each sub-demuxer stream, -1 none, -2 undecided */
++    int nb_ts_map;
++    int *last_clip;             /* per output stream, for packets without a position */
++
++    int discontinuity;          /* the sub-demuxer reads to EOF before the next clip */
++    uint8_t *held;              /* data of the next clip, read along with the discontinuity */
++    unsigned held_alloc;
++    int held_size;
++    int64_t held_pos;
++    int sync_skip;              /* bytes to drop before the next data */
++    int read_error;
++    int sequential;             /* the last read was not the first after opening or seeking */
++    int64_t pos_shift;          /* bytes libbluray skipped without counting, see bdmv_read_data() */
++} BDMVContext;
++
++static int bdmv_interrupt(void *opaque)
++{
++    AVFormatContext *s = opaque;
++
++    /* the player swaps the callback while seeking, so read it on every call */
++    return ff_check_interrupt(&s->interrupt_callback);
++}
++
++static int bdmv_is(const char *name, int len, const char *str)
++{
++    return len == strlen(str) && !av_strncasecmp(name, str, len);
++}
++
++/* Splits a BDMV directory, index.bdmv, MovieObject.bdmv or .mpls path, also one in BACKUP,
++ * into the disc root and, for a playlist file, its number. Other paths are disc roots or images. */
++static int bdmv_parse_path(const char *url, char **root, int *playlist)
++{
++#define IS_SEP(c) ((c) == '/' || (c) == '\\')
++    const char *name[4], *p = url + strlen(url);
++    int len[4], depth = 0;
++
++    for (int i = 0; i < 4; i++) {
++        const char *end;
++        while (p > url && IS_SEP(p[-1]))
++            p--;
++        for (end = p; p > url && !IS_SEP(p[-1]); p--);
++        name[i] = p;
++        len[i]  = end - p;
++    }
++#undef IS_SEP
++
++    *playlist = -1;
++    if (len[0] == 10 && !av_strncasecmp(name[0] + 5, ".mpls", 5) && bdmv_is(name[1], len[1], "PLAYLIST")) {
++        if (bdmv_is(name[2], len[2], "BDMV"))
++            depth = 3;
++        else if (bdmv_is(name[2], len[2], "BACKUP") && bdmv_is(name[3], len[3], "BDMV"))
++            depth = 4;
++        if (depth) {
++            for (int i = 0; i < 5; i++)
++                if (name[0][i] < '0' || name[0][i] > '9')
++                    return AVERROR(EINVAL);
++            *playlist = strtol(name[0], NULL, 10);
++        }
++    } else if (bdmv_is(name[0], len[0], "index.bdmv") || bdmv_is(name[0], len[0], "MovieObject.bdmv")) {
++        if (bdmv_is(name[1], len[1], "BDMV"))
++            depth = 2;
++        else if (bdmv_is(name[1], len[1], "BACKUP") && bdmv_is(name[2], len[2], "BDMV"))
++            depth = 3;
++    } else if (bdmv_is(name[0], len[0], "BDMV")) {
++        depth = 1;
++    }
++
++    /* keeps the separator after the root, which a drive root needs */
++    if (!depth)
++        *root = av_strdup(url);
++    else if (name[depth - 1] == url)
++        *root = av_strdup(".");
++    else
++        *root = av_strndup(url, name[depth - 1] - url);
++    return *root ? 0 : AVERROR(ENOMEM);
++}
++
++/* Selects the playlist of a .mpls path, else the playlist option, else libbluray's main title
++ * or the longest one, else up to two more of the longest titles if it cannot be opened. A
++ * playlist from the path must open; one from the option may be gone, as after a disc swap. */
++static int bdmv_select_title(AVFormatContext *s, int playlist, BLURAY_TITLE_INFO **title,
++                             const char **source, int *nb_titles)
++{
++    BDMVContext *c = s->priv_data;
++    int64_t *durations = NULL;
++    int idx, nb, wanted = playlist >= 0 ? playlist : c->opt_playlist;
++
++    *nb_titles = 0;
++    if (wanted >= 0) {
++        *source = "specified";
++        if (bd_select_playlist(c->bd, wanted) &&
++            (*title = bd_get_playlist_info(c->bd, wanted, 0)))
++            return 0;
++        if (playlist >= 0) {
++            av_log(s, AV_LOG_ERROR, "Cannot open playlist %05d.mpls\n", playlist);
++            return AVERROR_BDMV_NO_TITLE;
++        }
++        av_log(s, AV_LOG_WARNING, "Cannot open playlist %05d.mpls, choosing a title\n", wanted);
++    }
++
++    nb = bd_get_titles(c->bd, TITLES_RELEVANT, BDMV_MIN_TITLE_SECONDS);
++    if (!nb)
++        nb = bd_get_titles(c->bd, TITLES_RELEVANT, 0);
++    *nb_titles = nb;
++    if (!nb) {
++        av_log(s, AV_LOG_ERROR, "No playable titles\n");
++        return AVERROR_BDMV_NO_TITLE;
++    }
++
++    idx     = bd_get_main_title(c->bd);
++    *source = "main";
++    for (int tries = 0; tries < BDMV_TITLE_TRIES; tries++) {
++        if (tries || idx < 0) {
++            /* reading every title's clip information is slow, so only when needed */
++            if (!durations) {
++                if (!(durations = av_malloc_array(nb, sizeof(*durations))))
++                    return AVERROR(ENOMEM);
++                for (int i = 0; i < nb; i++) {
++                    BLURAY_TITLE_INFO *info = bd_get_title_info(c->bd, i, 0);
++                    durations[i] = info ? info->duration : -1;
++                    bd_free_title_info(info);
++                }
++                if (idx >= 0)
++                    durations[idx] = -1;
++            }
++            idx = -1;
++            for (int i = 0; i < nb; i++)
++                if (durations[i] >= 0 && (idx < 0 || durations[i] > durations[idx]))
++                    idx = i;
++            if (idx < 0)
++                break;
++            durations[idx] = -1;
++            *source = tries ? "next" : "longest";
++        }
++        if (bd_select_title(c->bd, idx) && (*title = bd_get_title_info(c->bd, idx, 0))) {
++            av_free(durations);
++            return 0;
++        }
++        av_log(s, AV_LOG_WARNING, "Cannot open title %d\n", idx);
++    }
++    av_free(durations);
++    av_log(s, AV_LOG_ERROR, "No title could be opened\n");
++    return AVERROR_BDMV_NO_TITLE;
++}
++
++static enum AVCodecID bdmv_codec_id(int coding_type)
++{
++    switch (coding_type) {
++    case 0x02: return AV_CODEC_ID_MPEG2VIDEO;
++    case 0x1B: return AV_CODEC_ID_H264;
++    case 0xEA: return AV_CODEC_ID_VC1;
++    case 0x24: return AV_CODEC_ID_HEVC;
++    case 0x80: return AV_CODEC_ID_PCM_BLURAY;
++    case 0x81: return AV_CODEC_ID_AC3;
++    case 0x82:
++    case 0x85:
++    case 0x86: return AV_CODEC_ID_DTS;
++    case 0x83: return AV_CODEC_ID_TRUEHD;
++    case 0x84: return AV_CODEC_ID_EAC3;
++    case 0x90: return AV_CODEC_ID_HDMV_PGS_SUBTITLE;
++    }
++    return AV_CODEC_ID_NONE;
++}
++
++/* Only what the STN tells for sure; decoding fills in the rest. */
++static void bdmv_stream_params(AVStream *st, const BLURAY_STREAM_INFO *si)
++{
++    static const uint16_t sizes[][2] = {
++        [BLURAY_VIDEO_FORMAT_480I]  = {  720,  480 }, [BLURAY_VIDEO_FORMAT_576I]  = {  720,  576 },
++        [BLURAY_VIDEO_FORMAT_480P]  = {  720,  480 }, [BLURAY_VIDEO_FORMAT_1080I] = { 1920, 1080 },
++        [BLURAY_VIDEO_FORMAT_720P]  = { 1280,  720 }, [BLURAY_VIDEO_FORMAT_1080P] = { 1920, 1080 },
++        [BLURAY_VIDEO_FORMAT_576P]  = {  720,  576 }, [BLURAY_VIDEO_FORMAT_2160P] = { 3840, 2160 },
++    };
++    static const AVRational rates[] = {
++        [BLURAY_VIDEO_RATE_24000_1001] = { 24000, 1001 }, [BLURAY_VIDEO_RATE_24]         = { 24, 1 },
++        [BLURAY_VIDEO_RATE_25]         = { 25, 1 },       [BLURAY_VIDEO_RATE_30000_1001] = { 30000, 1001 },
++        [BLURAY_VIDEO_RATE_50]         = { 50, 1 },       [BLURAY_VIDEO_RATE_60000_1001] = { 60000, 1001 },
++    };
++    AVCodecParameters *par = st->codecpar;
++
++    if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
++        if (si->format < FF_ARRAY_ELEMS(sizes)) {
++            par->width  = sizes[si->format][0];
++            par->height = sizes[si->format][1];
++        }
++        if (si->rate < FF_ARRAY_ELEMS(rates))
++            st->avg_frame_rate = rates[si->rate];
++    } else if (par->codec_type == AVMEDIA_TYPE_AUDIO) {
++        switch (si->rate) {
++        case BLURAY_AUDIO_RATE_48:         par->sample_rate = 48000;  break;
++        case BLURAY_AUDIO_RATE_96:
++        case BLURAY_AUDIO_RATE_96_COMBO:   par->sample_rate = 96000;  break;
++        case BLURAY_AUDIO_RATE_192:
++        case BLURAY_AUDIO_RATE_192_COMBO:  par->sample_rate = 192000; break;
++        }
++        if (si->format == BLURAY_AUDIO_FORMAT_MONO)
++            par->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO;
++        else if (si->format == BLURAY_AUDIO_FORMAT_STEREO)
++            par->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
++    }
++    if (si->lang[0])
++        av_dict_set(&st->metadata, "language", (const char *)si->lang, 0);
++}
++
++/* Adds the stream of an STN entry on the first pass, marks it as listed by the clip on the second. */
++static int bdmv_stn_stream(AVFormatContext *s, const BLURAY_STREAM_INFO *si,
++                           enum AVMediaType type, int clip)
++{
++    BDMVContext *c = s->priv_data;
++    enum AVCodecID codec_id = bdmv_codec_id(si->coding_type);
++    AVStream *st = NULL;
++
++    for (int i = 0; i < s->nb_streams && !st; i++)
++        if (s->streams[i]->id == si->pid)
++            st = s->streams[i];
++
++    if (clip >= 0) {
++        if (!st)
++            return 0;
++        if (st->codecpar->codec_id == codec_id)
++            c->stn[clip * s->nb_streams + st->index] = 1;
++        else
++            av_log(s, AV_LOG_WARNING, "Clip %d codes stream 0x%x as 0x%02x, unlike the first, ignored\n",
++                   clip, si->pid, si->coding_type);
++        return 0;
++    }
++
++    if (st)
++        return 0;
++    if (codec_id == AV_CODEC_ID_NONE || avcodec_get_type(codec_id) != type) {
++        av_log(s, AV_LOG_WARNING, "Stream 0x%x with coding type 0x%02x is not supported\n",
++               si->pid, si->coding_type);
++        return 0;
++    }
++    if (!(st = avformat_new_stream(s, NULL)))
++        return AVERROR(ENOMEM);
++    st->id                   = si->pid;
++    st->codecpar->codec_type = type;
++    st->codecpar->codec_id   = codec_id;
++    st->start_time           = 0;
++    st->duration             = c->duration;
++    avpriv_set_pts_info(st, 64, 1, BDMV_TIME_BASE);
++    bdmv_stream_params(st, si);
++    if (type == AVMEDIA_TYPE_AUDIO) {
++        int first = 1;
++        for (int i = 0; i < st->index; i++)
++            first &= s->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO;
++        if (first)
++            st->disposition |= AV_DISPOSITION_DEFAULT;
++    }
++    return 0;
++}
++
++/* The primary video, primary audio and PG streams of all play items, in order of appearance.
++ * Enhancement layers, IG and secondary streams are left out; TextST lives in sub-paths,
++ * which libbluray does not read in the main stream. */
++static int bdmv_streams_setup(AVFormatContext *s, const BLURAY_TITLE_INFO *title)
++{
++    BDMVContext *c = s->priv_data;
++    int ret;
++
++    for (int pass = 0; pass < 2; pass++) {
++        if (pass) {
++            if (!s->nb_streams) {
++                av_log(s, AV_LOG_ERROR, "Title has no supported streams\n");
++                return AVERROR_BDMV_NO_TITLE;
++            }
++            if (!(c->stn = av_calloc(c->nb_clips, s->nb_streams)) ||
++                !(c->last_clip = av_malloc_array(s->nb_streams, sizeof(*c->last_clip))))
++                return AVERROR(ENOMEM);
++            for (int i = 0; i < s->nb_streams; i++)
++                c->last_clip[i] = -1;
++        }
++        for (int i = 0; i < c->nb_clips; i++) {
++            const BLURAY_CLIP_INFO *ci = &title->clips[i];
++            int clip = pass ? i : -1;
++
++            if (ci->video_stream_count &&
++                (ret = bdmv_stn_stream(s, &ci->video_streams[0], AVMEDIA_TYPE_VIDEO, clip)) < 0)
++                return ret;
++            for (int j = 0; j < ci->audio_stream_count; j++)
++                if ((ret = bdmv_stn_stream(s, &ci->audio_streams[j], AVMEDIA_TYPE_AUDIO, clip)) < 0)
++                    return ret;
++            for (int j = 0; j < ci->pg_stream_count; j++)
++                if ((ret = bdmv_stn_stream(s, &ci->pg_streams[j], AVMEDIA_TYPE_SUBTITLE, clip)) < 0)
++                    return ret;
++        }
++    }
++    return 0;
++}
++
++static int bdmv_title_setup(AVFormatContext *s, const BLURAY_TITLE_INFO *title)
++{
++    BDMVContext *c = s->priv_data;
++    int64_t pos = 0;
++
++    if (!title->clip_count || !title->duration) {
++        av_log(s, AV_LOG_ERROR, "Playlist %05d.mpls is empty\n", title->playlist);
++        return AVERROR_BDMV_NO_TITLE;
++    }
++    if (!(c->clips = av_calloc(title->clip_count, sizeof(*c->clips))))
++        return AVERROR(ENOMEM);
++    c->nb_clips = title->clip_count;
++    for (int i = 0; i < c->nb_clips; i++) {
++        const BLURAY_CLIP_INFO *ci = &title->clips[i];
++        c->clips[i] = (BDMVClip){ .pos = pos, .start = ci->start_time, .in = ci->in_time };
++        pos += (int64_t)ci->pkt_count * BDMV_SOURCE_PACKET;
++        if (i)
++            c->clips[i - 1].end = ci->start_time;
++    }
++    c->clips[c->nb_clips - 1].end = title->duration;
++    c->duration = title->duration;
++    s->duration = av_rescale(title->duration, AV_TIME_BASE, BDMV_TIME_BASE);
++
++    for (int i = 0; i < title->chapter_count; i++) {
++        const BLURAY_TITLE_CHAPTER *ch = &title->chapters[i];
++        if (!avpriv_new_chapter(s, i, (AVRational){ 1, BDMV_TIME_BASE },
++                                ch->start, ch->start + ch->duration, NULL))
++            return AVERROR(ENOMEM);
++    }
++    av_dict_set_int(&s->metadata, "bluray_playlist", title->playlist, 0);
++    return 0;
++}
++
++/* Feeds the sub-demuxer. libbluray splits reads at clip boundaries and reports a non-seamless
++ * connection with the first read of the next clip; that data is held back and the sub-demuxer
++ * gets EOF, so it drains before it is reset. */
++static int bdmv_read_data(void *opaque, uint8_t *buf, int buf_size)
++{
++    AVFormatContext *s = opaque;
++    BDMVContext *c = s->priv_data;
++    BD_EVENT ev;
++    int64_t start = 0;
++    int ret, discontinuity = 0, end = 0, playitem = -1;
++
++    if (c->read_error)
++        return c->read_error;
++    if (c->discontinuity)
++        return AVERROR_EOF;
++    if (c->held_size) {
++        ret = FFMIN(buf_size, c->held_size);
++        memcpy(buf, c->held, ret);
++        memmove(c->held, c->held + ret, c->held_size - ret);
++        start         = c->held_pos;
++        c->held_pos  += ret;
++        c->held_size -= ret;
++        goto out;
++    }
++
++    /* reads return no data on broken units, still clips and missing data at a clip end */
++    for (;;) {
++        if (ff_check_interrupt(&s->interrupt_callback))
++            return AVERROR_EXIT;
++        ret = bd_read_ext(c->bd, buf, buf_size, &ev);
++        for (; ev.event != BD_EVENT_NONE; bd_get_event(c->bd, &ev)) {
++            switch (ev.event) {
++            case BD_EVENT_PLAYITEM:
++                playitem = ev.param;
++                break;
++            case BD_EVENT_DISCONTINUITY:
++                discontinuity = 1;
++                break;
++            case BD_EVENT_END_OF_TITLE:
++                end = 1;
++                break;
++            case BD_EVENT_STILL_TIME:
++                /* an endless still waits for a menu action, and there are no menus here */
++                if (ev.param)
++                    bd_read_skip_still(c->bd);
++                else
++                    end = 1;
++                break;
++            case BD_EVENT_ENCRYPTED:
++                av_log(s, AV_LOG_ERROR, "Encrypted data at %"PRIu64"\n", bd_tell(c->bd));
++                c->read_error = AVERROR_BDMV_ENCRYPTED;
++                break;
++            case BD_EVENT_ERROR:
++                av_log(s, AV_LOG_ERROR, "Read error at %"PRIu64"\n", bd_tell(c->bd));
++                c->read_error = AVERROR(EIO);
++                break;
++            }
++        }
++        if (ret < 0 && !c->read_error) {
++            av_log(s, AV_LOG_ERROR, "Read error at %"PRIu64"\n", bd_tell(c->bd));
++            c->read_error = AVERROR(EIO);
++        }
++        if (c->read_error)
++            return c->read_error;
++        if (ret > 0)
++            break;
++        if (discontinuity || end)
++            break;
++    }
++
++    if (ret > 0) {
++        /* libbluray rewinds over PAT, PMT and PCR packets after seeking, so ask it where this
++         * is. It does not count units it skips, broken or missing at the end of a truncated
++         * clip, so a play item reached in sequence sets the position again. */
++        start = (int64_t)bd_tell(c->bd) - ret + c->pos_shift;
++        if (c->sequential && playitem >= 0 && playitem < c->nb_clips &&
++            start != c->clips[playitem].pos) {
++            av_log(s, AV_LOG_WARNING, "Clip %d starts %"PRId64" bytes early, data was skipped\n",
++                   playitem, c->clips[playitem].pos - start);
++            c->pos_shift += c->clips[playitem].pos - start;
++            start         = c->clips[playitem].pos;
++        }
++        c->sequential = 1;
++    }
++    if (discontinuity) {
++        c->discontinuity = 1;
++        if (ret > 0) {
++            uint8_t *held = av_fast_realloc(c->held, &c->held_alloc, ret);
++            if (!held)
++                return AVERROR(ENOMEM);
++            c->held      = held;
++            c->held_size = ret;
++            c->held_pos  = start;
++            memcpy(c->held, buf, ret);
++        }
++        return AVERROR_EOF;
++    }
++    if (ret <= 0)
++        return AVERROR_EOF;
++
++out:
++    /* mpegts reads a TS packet and then skips the header of the next source packet, so it
++     * starts at a sync byte. libbluray returns whole source packets here. */
++    if (c->sync_skip) {
++        ret   -= c->sync_skip;
++        start += c->sync_skip;
++        memmove(buf, buf + c->sync_skip, ret);
++        c->sync_skip = 0;
++    }
++    c->ts_pb.pub.pos = start;
++    return ret;
++}
++
++/* Starts the sub-demuxer reading, also after a discontinuity or a seek. mpegts expects a sync
++ * byte where it starts and goes back there after probing, while libbluray only tells where its
++ * data starts after reading it, so the first data goes in the buffer here. */
++static int bdmv_ts_restart(AVFormatContext *s)
++{
++    BDMVContext *c = s->priv_data;
++    AVIOContext *pb = &c->ts_pb.pub;
++    int ret;
++
++    if (c->ts)
++        avformat_flush(c->ts);
++    for (int i = 0; i < s->nb_streams; i++)
++        c->last_clip[i] = -1;
++    c->sync_skip = BDMV_TP_EXTRA_HEADER;
++    /* sets pb->pos to where the data starts */
++    ret = bdmv_read_data(s, pb->buffer, pb->buffer_size);
++    pb->buf_ptr     = pb->buf_ptr_max = pb->buffer;
++    pb->buf_end     = pb->buffer + FFMAX(ret, 0);
++    pb->pos        += FFMAX(ret, 0);
++    pb->eof_reached = ret < 0;
++    pb->error       = ret < 0 && ret != AVERROR_EOF ? ret : 0;
++    c->ts_pb.bytes_read += FFMAX(ret, 0);
++    return pb->error;
++}
++
++static int bdmv_ts_open(AVFormatContext *s)
++{
++    extern const FFInputFormat ff_mpegts_demuxer;
++    BDMVContext *c = s->priv_data;
++    uint8_t *buf = av_malloc(BDMV_TS_BUFFER);
++    int ret;
++
++    if (!buf)
++        return AVERROR(ENOMEM);
++    ffio_init_context(&c->ts_pb, buf, BDMV_TS_BUFFER, 0, s, bdmv_read_data, NULL, NULL);
++    c->ts_pb.pub.seekable = 0;
++    if ((ret = bdmv_ts_restart(s)) < 0)
++        return ret;
++
++    if (!(c->ts = avformat_alloc_context()))
++        return AVERROR(ENOMEM);
++    if ((ret = ff_copy_whiteblacklists(c->ts, s)) < 0) {
++        avformat_free_context(c->ts);
++        c->ts = NULL;
++        return ret;
++    }
++    c->ts->flags               = AVFMT_FLAG_CUSTOM_IO;
++    c->ts->probesize           = BDMV_TS_PROBESIZE;
++    /* the 33-bit wrap of clip PTS is handled here; with clips going back in time,
++     * FFmpeg's correction would add 2^33 to later ones */
++    c->ts->correct_ts_overflow = 0;
++    c->ts->interrupt_callback  = (AVIOInterruptCB){ bdmv_interrupt, s };
++    c->ts->pb                  = &c->ts_pb.pub;
++    c->ts->io_open             = NULL;
++    if ((ret = avformat_open_input(&c->ts, "", &ff_mpegts_demuxer.p, NULL)) < 0)
++        return c->read_error ? c->read_error : ret;
++    if (!c->ts->nb_streams) {
++        av_log(s, AV_LOG_ERROR, "No PMT within %d bytes\n", BDMV_TS_PROBESIZE);
++        return c->read_error ? c->read_error : AVERROR_INVALIDDATA;
++    }
++    return 0;
++}
++
++static int bdmv_read_header(AVFormatContext *s)
++{
++    BDMVContext *c = s->priv_data;
++    BLURAY_TITLE_INFO *title = NULL;
++    const char *source = NULL;
++    char *root;
++    int64_t start = av_gettime_relative();
++    int playlist, nb_titles, ret;
++
++    if ((ret = bdmv_parse_path(s->url, &root, &playlist)) < 0)
++        return ret;
++    ret = ff_bluray_open(root, NULL, &s->interrupt_callback, &c->bd, &c->access);
++    av_free(root);
++    if (ret == AVERROR_INVALIDDATA) {
++        av_log(s, AV_LOG_ERROR, "No Blu-ray disc found\n");
++        return AVERROR_BDMV_NOT_BLURAY;
++    }
++    if (ret < 0) {
++        av_log(s, AV_LOG_ERROR, "Cannot open the disc\n");
++        return ret;
++    }
++    /* AACS is told by the data, as decrypted copies often keep the AACS directory */
++    if ((ret = bdmv_select_title(s, playlist, &title, &source, &nb_titles)) < 0 ||
++        (ret = bdmv_title_setup(s, title)) < 0 ||
++        (ret = bdmv_streams_setup(s, title)) < 0)
++        goto end;
++    av_dict_set(&s->metadata, "bluray_title_source", source, 0);
++
++    /* starts libbluray's event queue, which reports non-seamless connections */
++    bd_get_event(c->bd, NULL);
++    if ((ret = bdmv_ts_open(s)) < 0)
++        goto end;
++
++    av_log(s, AV_LOG_INFO, "Playing %05d.mpls (%s of %d titles): %.3f s, %d clips, %d streams, "
++           "%"PRId64" bytes read, %"PRId64" ms\n", title->playlist, source, nb_titles,
++           c->duration / (double)BDMV_TIME_BASE, c->nb_clips, s->nb_streams,
++           c->ts_pb.bytes_read, (av_gettime_relative() - start) / 1000);
++
++end:
++    bd_free_title_info(title);
++    return ret;
++}
++
++/* Returns the output stream of a sub-demuxer stream, matching new ones by PID and codec.
++ * A TrueHD PID also carries an AC-3 core stream, which has a different codec. */
++static int bdmv_ts_stream(AVFormatContext *s, int index)
++{
++    BDMVContext *c = s->priv_data;
++    const AVStream *ts_st = c->ts->streams[index];
++    int ret;
++
++    if (index >= c->nb_ts_map) {
++        if ((ret = av_reallocp_array(&c->ts_map, c->ts->nb_streams, sizeof(*c->ts_map))) < 0) {
++            c->nb_ts_map = 0;
++            return ret;
++        }
++        for (int i = c->nb_ts_map; i < c->ts->nb_streams; i++)
++            c->ts_map[i] = -2;
++        c->nb_ts_map = c->ts->nb_streams;
++    }
++    if (c->ts_map[index] != -2)
++        return c->ts_map[index];
++    /* not identified yet */
++    if (ts_st->codecpar->codec_id == AV_CODEC_ID_NONE)
++        return -1;
++
++    c->ts_map[index] = -1;
++    for (int i = 0; i < s->nb_streams; i++) {
++        if (s->streams[i]->id != ts_st->id)
++            continue;
++        if (s->streams[i]->codecpar->codec_id == ts_st->codecpar->codec_id)
++            c->ts_map[index] = i;
++        else if (s->streams[i]->codecpar->codec_id != AV_CODEC_ID_TRUEHD)
++            av_log(s, AV_LOG_WARNING, "Stream 0x%x is %s in the clip and %s in the playlist, ignored\n",
++                   ts_st->id, avcodec_get_name(ts_st->codecpar->codec_id),
++                   avcodec_get_name(s->streams[i]->codecpar->codec_id));
++        break;
++    }
++    if (c->ts_map[index] < 0) {
++        av_log(s, AV_LOG_VERBOSE, "Ignoring clip stream 0x%x (%s)\n",
++               ts_st->id, avcodec_get_name(ts_st->codecpar->codec_id));
++        c->ts->streams[index]->discard = AVDISCARD_ALL;
++    }
++    return c->ts_map[index];
++}
++
++/* Returns the clip of a packet by its position, else that of the stream's previous packet. */
++static int bdmv_packet_clip(BDMVContext *c, int64_t pos, int stream)
++{
++    int lo = 0, hi = c->nb_clips - 1;
++
++    if (pos < 0)
++        return c->last_clip[stream];
++    while (lo < hi) {
++        int mid = (lo + hi + 1) / 2;
++        if (c->clips[mid].pos <= pos)
++            lo = mid;
++        else
++            hi = mid - 1;
++    }
++    return c->last_clip[stream] = lo;
++}
++
++/* Maps a clip PTS to playlist time; the 33-bit difference handles a wrap either way. */
++static int64_t bdmv_playlist_time(const BDMVClip *clip, int64_t ts)
++{
++    if (ts == AV_NOPTS_VALUE)
++        return ts;
++    return clip->start + ((ts - clip->in + (1LL << 32)) & ((1LL << 33) - 1)) - (1LL << 32);
++}
++
++static int bdmv_read_packet(AVFormatContext *s, AVPacket *pkt)
++{
++    BDMVContext *c = s->priv_data;
++    const BDMVClip *clip;
++    enum AVMediaType type;
++    int64_t ts;
++    int idx, i, ret;
++
++    if ((ret = av_read_frame(c->ts, pkt)) < 0) {
++        if (ret == AVERROR_EOF && c->discontinuity) {
++            int64_t pos = c->held_size ? c->held_pos : (int64_t)bd_tell(c->bd);
++            av_log(s, AV_LOG_VERBOSE, "Non-seamless connection at %"PRId64"\n", pos);
++            c->discontinuity = 0;
++            bdmv_ts_restart(s);
++            return FFERROR_REDO;
++        }
++        if (ret == AVERROR_EOF || ret == AVERROR_EXIT)
++            return ret;
++        /* players tell the end of input by these, as there is no AVIOContext */
++        av_log(s, AV_LOG_ERROR, "Reading failed: %s\n", av_err2str(ret));
++        return AVERROR(EIO);
++    }
++
++    if ((idx = bdmv_ts_stream(s, pkt->stream_index)) < 0) {
++        av_packet_unref(pkt);
++        return idx == -1 ? FFERROR_REDO : idx;
++    }
++    /* the play item does not list the stream */
++    if ((i = bdmv_packet_clip(c, pkt->pos, idx)) < 0 || !c->stn[i * s->nb_streams + idx])
++        goto drop;
++
++    clip     = &c->clips[i];
++    type     = s->streams[idx]->codecpar->codec_type;
++    pkt->pts = bdmv_playlist_time(clip, pkt->pts);
++    pkt->dts = bdmv_playlist_time(clip, pkt->dts);
++    pkt->stream_index = idx;
++
++    /* Outside the clip: video may still be referenced by the frames that follow, so the
++     * decoder drops it; PG data segments come before their composition, so only the end
++     * applies to subtitles. */
++    ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
++    if (ts != AV_NOPTS_VALUE && ts >= clip->end) {
++        if (type != AVMEDIA_TYPE_VIDEO)
++            goto drop;
++        pkt->flags |= AV_PKT_FLAG_DISCARD;
++    } else if (ts != AV_NOPTS_VALUE && ts < clip->start) {
++        if (type == AVMEDIA_TYPE_AUDIO)
++            goto drop;
++        if (type == AVMEDIA_TYPE_VIDEO)
++            pkt->flags |= AV_PKT_FLAG_DISCARD;
++    }
++    return 0;
++
++drop:
++    av_packet_unref(pkt);
++    return FFERROR_REDO;
++}
++
++static int bdmv_read_seek(AVFormatContext *s, int stream_index, int64_t timestamp, int flags)
++{
++    BDMVContext *c = s->priv_data;
++    int64_t start = av_gettime_relative(), bytes_read = c->ts_pb.bytes_read, pos, landed;
++    int i = 0, ret;
++
++    timestamp = av_clip64(timestamp, 0, c->duration - 1);
++    while (i + 1 < c->nb_clips && c->clips[i + 1].start <= timestamp)
++        i++;
++    /* on failure, libbluray stays where it was */
++    pos    = bd_seek_time(c->bd, timestamp);
++    landed = bd_tell_time(c->bd);
++    if (landed > timestamp || landed < c->clips[i].start) {
++        av_log(s, AV_LOG_ERROR, "Seeking to %.3f s failed, at %.3f s\n",
++               timestamp / (double)BDMV_TIME_BASE, landed / (double)BDMV_TIME_BASE);
++        return AVERROR(EIO);
++    }
++
++    c->discontinuity    = 0;
++    c->held_size        = 0;
++    c->read_error       = 0;
++    c->sequential       = 0;
++    c->pos_shift        = 0;
++    c->ts_pb.bytes_read = 0;
++    if ((ret = bdmv_ts_restart(s)) < 0)
++        return ret;
++    av_log(s, AV_LOG_INFO, "Seeking to %.3f s: clip %d at %"PRId64", key frame at %.3f s, "
++           "%"PRId64" ms, %"PRId64" bytes read before\n", timestamp / (double)BDMV_TIME_BASE,
++           i, pos, landed / (double)BDMV_TIME_BASE, (av_gettime_relative() - start) / 1000,
++           bytes_read);
++    return 0;
++}
++
++static int bdmv_read_close(AVFormatContext *s)
++{
++    BDMVContext *c = s->priv_data;
++
++    if (c->ts)
++        av_log(s, AV_LOG_VERBOSE, "%"PRId64" bytes read since the last seek\n", c->ts_pb.bytes_read);
++    avformat_close_input(&c->ts);
++    av_freep(&c->ts_pb.pub.buffer);
++    av_freep(&c->clips);
++    av_freep(&c->stn);
++    av_freep(&c->ts_map);
++    av_freep(&c->last_clip);
++    av_freep(&c->held);
++    if (c->bd)
++        bd_close(c->bd);
++    c->bd = NULL;
++    destroy_bluray_custom_access(&c->access);
++    return 0;
++}
++
++#define OFFSET(x) offsetof(BDMVContext, x)
++static const AVOption bdmv_options[] = {
++    { "playlist", "playlist number to prefer (-1 = main title)", OFFSET(opt_playlist), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 99999, AV_OPT_FLAG_DECODING_PARAM },
++    { NULL }
++};
++
++static const AVClass bdmv_class = {
++    .class_name = "BDMV demuxer",
++    .item_name  = av_default_item_name,
++    .option     = bdmv_options,
++    .version    = LIBAVUTIL_VERSION_INT,
++};
++
++const FFInputFormat ff_bdmv_demuxer = {
++    .p.name         = "bdmv",
++    .p.long_name    = NULL_IF_CONFIG_SMALL("Blu-ray Disc Movie"),
++    .p.priv_class   = &bdmv_class,
++    /* seeks only by time, through the EP maps */
++    .p.flags        = AVFMT_NOFILE | AVFMT_SHOW_IDS | AVFMT_NO_BYTE_SEEK |
++                      AVFMT_NOBINSEARCH | AVFMT_NOGENSEARCH,
++    .priv_data_size = sizeof(BDMVContext),
++    .flags_internal = FF_INFMT_FLAG_INIT_CLEANUP,
++    .read_header    = bdmv_read_header,
++    .read_packet    = bdmv_read_packet,
++    .read_seek      = bdmv_read_seek,
++    .read_close     = bdmv_read_close,
++};
+diff --git a/libavformat/bluray.c b/libavformat/bluray.c
+--- a/libavformat/bluray.c
++++ b/libavformat/bluray.c
+@@ -146,31 +146,10 @@ static int bluray_open(URLContext *h, const char *path, int flags,
+ 
+     diskname = ff_urldecode(diskname, 0);
+ 
+-    fs_access *access = NULL;
+-    // 判断是否为本地文件路径（不需要 custom access）
+-    // 包括：file:// 协议、Unix 绝对路径 /、Windows 路径 C:\、Windows UNC \\server
+-    int is_local_file = av_strstart(diskname, "file://", NULL) ||
+-                        av_strstart(diskname, "/", NULL) ||
+-                        (diskname[0] != '\0' &&
+-                         ((diskname[1] == ':' && ((diskname[0] >= 'a' && diskname[0] <= 'z') ||
+-                                                   (diskname[0] >= 'A' && diskname[0] <= 'Z'))) ||
+-                          (diskname[0] == '\\' && diskname[1] == '\\')));
+-
+-    // file protocol can't handle AVIO_FLAG_DIRECT flag, so local file not create custom access
+-    if (!is_local_file) {
+-        access = create_bluray_custom_access(diskname, options, &h->interrupt_callback);
+-    }
+-
+-    bd->bd = bd_open_fs(diskname, NULL, access);
+-
+-    if (!bd->bd || is_bluray_custom_access_cancelled(access)) {
++    if (ff_bluray_open(diskname, options, &h->interrupt_callback, &bd->bd, &bd->access) < 0) {
+         av_log(h, AV_LOG_ERROR, "bd_open() failed\n");
+-        if (access) {
+-            destroy_bluray_custom_access(&access);
+-        }
+         return AVERROR(EIO);
+     }
+-    bd->access = access;
+ 
+     /* check if disc can be played */
+     if (check_disc_info(h) < 0) {
+diff --git a/libavformat/bluray_custom_fs.c b/libavformat/bluray_custom_fs.c
+--- a/libavformat/bluray_custom_fs.c
++++ b/libavformat/bluray_custom_fs.c
+@@ -24,6 +24,7 @@
+ #include "libavutil/mem.h"
+ #include "lrucache.h"
+ #include "url.h"
++#include <libbluray/bluray.h>
+ #include <libbluray/bluray-fs.h>
+ #include <memory.h>
+ 
+@@ -519,7 +520,7 @@ static struct bd_dir_s *open_dir(void *fs_handle, const char *rel_path)
+     return dir;
+ }
+ 
+-int is_bluray_custom_access_cancelled(fs_access *access)
++static int is_bluray_custom_access_cancelled(fs_access *access)
+ {
+     if (!access) {
+         return 0;
+@@ -530,8 +531,8 @@ int is_bluray_custom_access_cancelled(fs_access *access)
+ }
+ 
+ // 构建fs_access结构体
+-fs_access *create_bluray_custom_access(const char *url, AVDictionary **options,
+-                                       const AVIOInterruptCB *int_cb)
++static fs_access *create_bluray_custom_access(const char *url, AVDictionary **options,
++                                              const AVIOInterruptCB *int_cb)
+ {
+     ff_bluray_access *opaque = av_mallocz(sizeof(ff_bluray_access));
+     if (!opaque) {
+@@ -560,3 +561,39 @@ fs_access *create_bluray_custom_access(const char *url, AVDictionary **options,
+     }
+     return NULL;
+ }
++
++int ff_bluray_open(const char *path, AVDictionary **options, const AVIOInterruptCB *int_cb,
++                   struct bluray **bd, fs_access **access)
++{
++    // 判断是否为本地文件路径（不需要 custom access）
++    // 包括：file:// 协议、Unix 绝对路径 /、Windows 路径 C:\、Windows UNC \\server
++    int is_local_file = av_strstart(path, "file://", NULL) ||
++                        av_strstart(path, "/", NULL) ||
++                        (path[0] != '\0' &&
++                         ((path[1] == ':' && ((path[0] >= 'a' && path[0] <= 'z') ||
++                                              (path[0] >= 'A' && path[0] <= 'Z'))) ||
++                          (path[0] == '\\' && path[1] == '\\')));
++    int cancelled;
++
++    *access = NULL;
++    // file protocol can't handle AVIO_FLAG_DIRECT flag, so local file not create custom access
++    if (!is_local_file) {
++        *access = create_bluray_custom_access(path, options, int_cb);
++    }
++
++    *bd = bd_open_fs(path, NULL, *access);
++    cancelled = is_bluray_custom_access_cancelled(*access);
++    if (*bd && !cancelled) {
++        return 0;
++    }
++    if (*bd) {
++        bd_close(*bd);
++        *bd = NULL;
++    }
++    destroy_bluray_custom_access(access);
++    if (cancelled) {
++        return AVERROR_EXIT;
++    }
++    // libbluray only opens what it detects as Blu-ray
++    return is_local_file && avio_check(path, AVIO_FLAG_READ) > 0 ? AVERROR_INVALIDDATA : AVERROR(EIO);
++}
+diff --git a/libavformat/bluray_custom_fs.h b/libavformat/bluray_custom_fs.h
+--- a/libavformat/bluray_custom_fs.h
++++ b/libavformat/bluray_custom_fs.h
+@@ -25,9 +25,18 @@
+ typedef struct fs_access fs_access;
+ typedef struct AVDictionary AVDictionary;
+ typedef struct AVIOInterruptCB AVIOInterruptCB;
++struct bluray;
+ 
+ void destroy_bluray_custom_access(fs_access **p);
+-int is_bluray_custom_access_cancelled(fs_access *access);
+-fs_access *create_bluray_custom_access(const char *url, AVDictionary **options,
+-                                       const AVIOInterruptCB *int_cb);
++
++/**
++ * Opens a disc image or root directory with libbluray: local and UNC paths through its own
++ * file access, other URLs through the protocol layer, with *access to be destroyed after
++ * bd_close().
++ *
++ * @return 0, AVERROR_EXIT if interrupted, AVERROR_INVALIDDATA if a readable local path holds
++ *         no Blu-ray disc, AVERROR(EIO) otherwise
++ */
++int ff_bluray_open(const char *path, AVDictionary **options, const AVIOInterruptCB *int_cb,
++                   struct bluray **bd, fs_access **access);
+ #endif /* bluray_custom_fs_smb2_h */

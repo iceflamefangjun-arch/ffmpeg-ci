@@ -73,6 +73,8 @@ jobs:
             pkgconf
             python
             nasm
+            meson
+            ninja
             autoconf
             automake
             libtool

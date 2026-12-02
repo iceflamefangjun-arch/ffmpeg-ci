@@ -57,7 +57,6 @@ popd
 
 patch -d ${DEPENDSPATH}/libbluray -p1 <${CURRENTPATH}/0001-skip-check-bdj-and-provide-reading-current-stream-fi.patch || exit
 patch -d ${DEPENDSPATH}/libbluray -p1 <${CURRENTPATH}/0002-add-bd_open_fs-function.patch || exit
-patch -d ${DEPENDSPATH}/libbluray -p1 <${CURRENTPATH}/0003-bluray-use-_wsopen-read-lseek-eg-function-operate-fi.patch || exit
 patch -d ${DEPENDSPATH}/libbluray -p1 <${CURRENTPATH}/configure.patch || exit
 
 ############################################################################################

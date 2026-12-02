@@ -115,9 +115,9 @@ else
 fi
 ############################################################################################
 
-trap "cd \"${FFMPEG_SRC_DIR}\" && git reset --hard && rm -f libavcodec/{av3a.h,av3a_parser.c} libavformat/{application.c,application.h,av3adec.c,bluray_custom_fs.c,bluray_custom_fs.h,dns_cache.c,dns_cache.h,drm_plugin.c,ijkutils.c,libsmb2.c,lrucache.c,lrucache.h,umd.c,dvd.c,bluray_util.h,disc_io.c,disc_io.h,dvdvideo_stream_io.c,dvdisodec.c} libavutil/{application.h,application.c}" EXIT
+trap "cd \"${FFMPEG_SRC_DIR}\" && git reset --hard && rm -f libavcodec/{av3a.h,av3a_parser.c} libavformat/{application.c,application.h,av3adec.c,bluray_custom_fs.c,bluray_custom_fs.h,dns_cache.c,dns_cache.h,drm_plugin.c,ijkutils.c,libsmb2.c,lrucache.c,lrucache.h,umd.c,dvd.c,bluray_util.h,disc_io.c,disc_io.h,dvdvideo_stream_io.c,dvdisodec.c,bdmvdec.c} libavutil/{application.h,application.c}" EXIT
 pushd "${FFMPEG_SRC_DIR}"
-git reset --hard && rm -f libavcodec/{av3a.h,av3a_parser.c} libavformat/{application.c,application.h,av3adec.c,bluray_custom_fs.c,bluray_custom_fs.h,dns_cache.c,dns_cache.h,drm_plugin.c,ijkutils.c,libsmb2.c,lrucache.c,lrucache.h,umd.c,dvd.c,bluray_util.h,disc_io.c,disc_io.h,dvdvideo_stream_io.c,dvdisodec.c}
+git reset --hard && rm -f libavcodec/{av3a.h,av3a_parser.c} libavformat/{application.c,application.h,av3adec.c,bluray_custom_fs.c,bluray_custom_fs.h,dns_cache.c,dns_cache.h,drm_plugin.c,ijkutils.c,libsmb2.c,lrucache.c,lrucache.h,umd.c,dvd.c,bluray_util.h,disc_io.c,disc_io.h,dvdvideo_stream_io.c,dvdisodec.c,bdmvdec.c}
 sed -i '/test "\$cc_type" != "\$ld_type" && die "LTO requires same compiler and linker"/d' configure
 popd
 
@@ -182,6 +182,8 @@ echo "Applying patch 0032-dvdvideo-iso-demuxer.patch..."
 patch -d "${FFMPEG_SRC_DIR}" -p1 <${CURRENTPATH}/0032-dvdvideo-iso-demuxer.patch || exit
 echo "Applying patch 0033-http-explicit-proxy-ignores-no-proxy.patch..."
 patch -d "${FFMPEG_SRC_DIR}" -p1 <${CURRENTPATH}/0033-http-explicit-proxy-ignores-no-proxy.patch || exit
+echo "Applying patch 0035-bdmv-demuxer.patch..."
+patch -d "${FFMPEG_SRC_DIR}" -p1 <${CURRENTPATH}/0035-bdmv-demuxer.patch || exit
 
 # clang-cl is detected by FFmpeg's configure script as an MSVC-compatible
 # compiler rather than as clang.  Therefore, its upstream clang-only ThinLTO
@@ -216,6 +218,7 @@ if [ "${BUILD}" = "static" ] || [ "${BUILD}" = "release" ]; then
         exit 1
     fi
     mv -f "${ffmpeg_configure}.tmp" "${ffmpeg_configure}" || exit
+    chmod +x "${ffmpeg_configure}" || exit
 fi
 
 #echo "Applying patch ffmpeg-configure.patch..."
@@ -298,6 +301,7 @@ do
     ffmpeg_libsmb2_flag="--disable-libsmb2"
     ffmpeg_libxml2_flag="--disable-libxml2"
     ffmpeg_zlib_flag="--disable-zlib"
+    ffmpeg_libdav1d_flag="--disable-libdav1d"
     ffmpeg_x86asm_flag=
     ffmpeg_optional_cflags=
     ffmpeg_optional_cppflags=
@@ -310,6 +314,7 @@ do
     libsmb2_pc_dir="${CURRENTPATH}/../libsmb2/${OUTPUT}/lib/pkgconfig"
     libxml2_pc_dir="${CURRENTPATH}/../libxml2/${OUTPUT}/lib/pkgconfig"
     zlib_pc_dir="${CURRENTPATH}/../zlib/${OUTPUT}/lib/pkgconfig"
+    dav1d_pc_dir="${CURRENTPATH}/../dav1d/${OUTPUT}/lib/pkgconfig"
     ffnvcodec_pc_dir="${CURRENTPATH}/../ffnvcodec/nv-codec-headers/lib/pkgconfig"
 
     if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
@@ -350,12 +355,20 @@ do
     append_pkg_config_dir "${libsmb2_pc_dir}"
     append_pkg_config_dir "${libxml2_pc_dir}"
     append_pkg_config_dir "${zlib_pc_dir}"
+    append_pkg_config_dir "${dav1d_pc_dir}"
     append_pkg_config_dir "${ffnvcodec_pc_dir}"
 
     if pkg_module_ready "${zlib_pc_dir}" "zlib"; then
         ffmpeg_zlib_flag="--enable-zlib"
     else
         echo "zlib metadata missing or incomplete for ${ARCH}: disabling zlib."
+    fi
+
+    # FFmpeg's native av1 decoder is hwaccel-only; libdav1d is the software AV1 decoder.
+    if pkg_module_ready "${dav1d_pc_dir}" "dav1d"; then
+        ffmpeg_libdav1d_flag="--enable-libdav1d"
+    else
+        echo "dav1d metadata missing or incomplete for ${ARCH}: disabling libdav1d (no software AV1 decoding)."
     fi
 
     if pkg_module_ready "${libxml2_pc_dir}" "libxml-2.0"; then
@@ -538,6 +551,7 @@ do
         ${ffmpeg_libudfread_flag}           \
         ${ffmpeg_libsmb2_flag}              \
         ${ffmpeg_libxml2_flag}              \
+        ${ffmpeg_libdav1d_flag}             \
         --disable-nvenc                     \
         --disable-cuda                      \
         --extra-libs="${LIBS}"              \
