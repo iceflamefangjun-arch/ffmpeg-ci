@@ -184,6 +184,10 @@ echo "Applying patch 0033-http-explicit-proxy-ignores-no-proxy.patch..."
 patch -d "${FFMPEG_SRC_DIR}" -p1 <${CURRENTPATH}/0033-http-explicit-proxy-ignores-no-proxy.patch || exit
 echo "Applying patch 0035-bdmv-demuxer.patch..."
 patch -d "${FFMPEG_SRC_DIR}" -p1 <${CURRENTPATH}/0035-bdmv-demuxer.patch || exit
+echo "Applying patch 0036-mpegts-bdmv-clip-ep-map-seek.patch..."
+patch -d "${FFMPEG_SRC_DIR}" -p1 <${CURRENTPATH}/0036-mpegts-bdmv-clip-ep-map-seek.patch || exit
+echo "Applying patch 0037-bluray-read-bdmv-playlists-in-parallel.patch..."
+patch -d "${FFMPEG_SRC_DIR}" -p1 <${CURRENTPATH}/0037-bluray-read-bdmv-playlists-in-parallel.patch || exit
 
 # clang-cl is detected by FFmpeg's configure script as an MSVC-compatible
 # compiler rather than as clang.  Therefore, its upstream clang-only ThinLTO

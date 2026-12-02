@@ -1,0 +1,313 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: shplayer <shplayer@local>
+Date: Wed, 2 Dec 2026 00:00:00 +0800
+Subject: [PATCH] mpegts: seek m2ts in a BDMV directory by its clip's EP map
+
+diff --git a/libavformat/mpegts.c b/libavformat/mpegts.c
+--- a/libavformat/mpegts.c
++++ b/libavformat/mpegts.c
+@@ -21,6 +21,7 @@
+ 
+ #include "config_components.h"
+ 
++#include "libavutil/avstring.h"
+ #include "libavutil/buffer.h"
+ #include "libavutil/crc.h"
+ #include "libavutil/internal.h"
+@@ -45,6 +46,10 @@
+ #if CONFIG_ICONV
+ #include <iconv.h>
+ #endif
++#if CONFIG_LIBBLURAY
++#include <libbluray/bluray.h>
++#include <libbluray/clpi_data.h>
++#endif
+ 
+ /* maximum size in which we look for synchronization if
+  * synchronization is lost */
+@@ -126,6 +131,11 @@ struct Program {
+     int pmt_found;
+ };
+ 
++struct ClipLanguage {
++    int pid;
++    char lang[4];
++};
++
+ struct MpegTSContext {
+     const AVClass *class;
+     /* user data */
+@@ -182,6 +192,14 @@ struct MpegTSContext {
+ 
+     AVStream *epg_stream;
+     AVBufferPool* pools[32];
++
++    /* from the clip information of an m2ts in a BDMV directory */
++    int clip_ep_pid;
++    int nb_clip_eps;
++    int64_t *clip_ep_pts;           /**< I frame PTS without its low 9 bits */
++    int64_t *clip_ep_pos;           /**< start of the I frame's source packet */
++    int nb_clip_langs;
++    struct ClipLanguage *clip_langs;
+ };
+ 
+ #define MPEGTS_OPTIONS \
+@@ -2328,6 +2346,20 @@ static int is_pes_stream(int stream_type, uint32_t prog_reg_desc)
+              (stream_type == 0x86 && prog_reg_desc == AV_RL32("CUEI")) );
+ }
+ 
++/* Blu-ray PMTs carry no language descriptors, the clip information has them. */
++static void set_clip_language(MpegTSContext *ts, AVStream *st, const PESContext *pes, int pid)
++{
++    for (int i = 0; i < ts->nb_clip_langs; i++) {
++        if (ts->clip_langs[i].pid != pid)
++            continue;
++        av_dict_set(&st->metadata, "language", ts->clip_langs[i].lang, AV_DICT_DONT_OVERWRITE);
++        if (pes && pes->sub_st)
++            av_dict_set(&pes->sub_st->metadata, "language", ts->clip_langs[i].lang,
++                        AV_DICT_DONT_OVERWRITE);
++        break;
++    }
++}
++
+ static void pmt_cb(MpegTSFilter *filter, const uint8_t *section, int section_len)
+ {
+     MpegTSContext *ts = filter->u.section_filter.opaque;
+@@ -2538,6 +2570,7 @@ static void pmt_cb(MpegTSFilter *filter, const uint8_t *section, int section_len
+             }
+         }
+         p = desc_list_end;
++        set_clip_language(ts, st, pes, pid);
+     }
+ 
+     if (!ts->pids[pcr_pid])
+@@ -3117,6 +3150,127 @@ static void seek_back(AVFormatContext *s, AVIOContext *pb, int64_t pos) {
+         av_log(s, (pb->seekable & AVIO_SEEKABLE_NORMAL) ? AV_LOG_ERROR : AV_LOG_INFO, "Unable to seek back to the start\n");
+ }
+ 
++#if CONFIG_LIBBLURAY
++/* Returns the CLPI path of a local BDMV/STREAM/nnnnn.m2ts, else NULL. */
++static char *clip_info_path(const char *url)
++{
++#define IS_SEP(c) ((c) == '/' || (c) == '\\')
++    const char *name[3], *end, *colon;
++    int len[3];
++
++    av_strstart(url, "file:", &url);
++    /* libbluray reads the CLPI file with its own file access */
++    colon = strchr(url, ':');
++    if (colon && colon != url + 1)
++        return NULL;
++    end = url + strlen(url);
++    for (int i = 0; i < 3; i++) {
++        const char *p = end;
++        while (p > url && !IS_SEP(p[-1]))
++            p--;
++        if (p == url)
++            return NULL;
++        name[i] = p;
++        len[i]  = end - p;
++        end     = p - 1;
++    }
++#undef IS_SEP
++
++    if (len[0] != 10 || av_strncasecmp(name[0] + 5, ".m2ts", 5) ||
++        len[1] != 6 || av_strncasecmp(name[1], "STREAM", 6) ||
++        len[2] != 4 || av_strncasecmp(name[2], "BDMV", 4))
++        return NULL;
++    for (int i = 0; i < 5; i++)
++        if (!av_isdigit(name[0][i]))
++            return NULL;
++    return av_asprintf("%.*sCLIPINF%c%.5s.clpi", (int)(name[1] - url), url, name[0][-1], name[0]);
++}
++
++/* An m2ts in a BDMV directory comes with a CLPI file. Its EP map gives the positions of the
++ * video's I frames, so seeking needs no binary search, and its program info gives the stream
++ * languages. The EP map is in the PTS domain of the file only with a single STC sequence. */
++static void mpegts_read_clip_info(AVFormatContext *s)
++{
++    MpegTSContext *ts = s->priv_data;
++    char *path = clip_info_path(s->url);
++    struct clpi_cl *cl = NULL;
++    const CLPI_EP_MAP_ENTRY *ep;
++    const char *reason = NULL;
++    int64_t size, prev_pts = -1, prev_pos = -1;
++    int n = 0;
++
++    if (!path)
++        return;
++    if (avio_check(path, AVIO_FLAG_READ) <= 0 || !(cl = bd_read_clpi(path))) {
++        av_log(s, AV_LOG_VERBOSE, "No clip information for the m2ts\n");
++        goto end;
++    }
++
++    for (int i = 0; i < cl->program.num_prog; i++) {
++        const CLPI_PROG *prog = &cl->program.progs[i];
++        for (int j = 0; j < prog->num_streams; j++) {
++            const CLPI_PROG_STREAM *cs = &prog->streams[j];
++            int k = 0;
++            while (k < ts->nb_clip_langs && ts->clip_langs[k].pid != cs->pid)
++                k++;
++            if (!cs->lang[0] || k < ts->nb_clip_langs)
++                continue;
++            if (av_reallocp_array(&ts->clip_langs, k + 1, sizeof(*ts->clip_langs)) < 0) {
++                ts->nb_clip_langs = 0;
++                goto end;
++            }
++            ts->clip_langs[k].pid = cs->pid;
++            av_strlcpy(ts->clip_langs[k].lang, cs->lang, sizeof(ts->clip_langs[k].lang));
++            ts->nb_clip_langs++;
++        }
++    }
++
++    size = (int64_t)cl->clip.num_source_packets * TS_DVHS_PACKET_SIZE;
++    ep   = cl->cpi.num_stream_pid ? &cl->cpi.entry[0] : NULL;
++    if (cl->sequence.num_atc_seq != 1 || cl->sequence.atc_seq[0].num_stc_seq != 1)
++        reason = "not a single STC sequence";
++    else if (!ep || ep->ep_stream_type != 1 || ep->num_ep_coarse <= 0 || ep->num_ep_fine <= 0)
++        reason = "no video EP map";
++    else if (size != avio_size(s->pb))
++        reason = "the file size differs";
++    else if (!(ts->clip_ep_pts = av_malloc_array(ep->num_ep_fine, sizeof(*ts->clip_ep_pts))) ||
++             !(ts->clip_ep_pos = av_malloc_array(ep->num_ep_fine, sizeof(*ts->clip_ep_pos))))
++        reason = "out of memory";
++    /* a coarse entry has the high bits of a run of fine entries */
++    for (int i = 0; !reason && i < ep->num_ep_coarse; i++) {
++        const CLPI_EP_COARSE *coarse = &ep->coarse[i];
++        int end = i + 1 < ep->num_ep_coarse ? ep->coarse[i + 1].ref_ep_fine_id : ep->num_ep_fine;
++
++        if (coarse->ref_ep_fine_id != n || end <= n || end > ep->num_ep_fine)
++            reason = "broken EP map";
++        for (; !reason && n < end; n++) {
++            const CLPI_EP_FINE *fine = &ep->fine[n];
++            int64_t pts = ((int64_t)(coarse->pts_ep & ~1) << 19) + ((int64_t)fine->pts_ep << 9);
++            int64_t pos = ((int64_t)(coarse->spn_ep & ~0x1FFFFu) + fine->spn_ep) * TS_DVHS_PACKET_SIZE;
++
++            if (pts <= prev_pts || pos <= prev_pos || pos >= size)
++                reason = "EP map out of order";
++            ts->clip_ep_pts[n] = prev_pts = pts;
++            ts->clip_ep_pos[n] = prev_pos = pos;
++        }
++    }
++
++    if (reason) {
++        av_log(s, AV_LOG_WARNING, "Clip information not used for seeking: %s\n", reason);
++        av_freep(&ts->clip_ep_pts);
++        av_freep(&ts->clip_ep_pos);
++    } else {
++        ts->nb_clip_eps = n;
++        ts->clip_ep_pid = ep->pid;
++        av_log(s, AV_LOG_VERBOSE, "Clip information: %d entry points of PID 0x%x\n", n, ep->pid);
++    }
++
++end:
++    bd_free_clpi(cl);
++    av_free(path);
++}
++#endif
++
+ static int mpegts_read_header(AVFormatContext *s)
+ {
+     MpegTSContext *ts = s->priv_data;
+@@ -3144,6 +3298,11 @@ static int mpegts_read_header(AVFormatContext *s)
+         /* first do a scan to get all the services */
+         seek_back(s, pb, pos);
+ 
++#if CONFIG_LIBBLURAY
++        if (ts->raw_packet_size == TS_DVHS_PACKET_SIZE)
++            mpegts_read_clip_info(s);
++#endif
++
+         mpegts_open_section_filter(ts, SDT_PID, sdt_cb, ts, 1);
+         mpegts_open_section_filter(ts, PAT_PID, pat_cb, ts, 1);
+         mpegts_open_section_filter(ts, EIT_PID, eit_cb, ts, 1);
+@@ -3309,6 +3468,10 @@ static void mpegts_free(MpegTSContext *ts)
+     for (i = 0; i < NB_PID_MAX; i++)
+         if (ts->pids[i])
+             mpegts_close_filter(ts, ts->pids[i]);
++
++    av_freep(&ts->clip_ep_pts);
++    av_freep(&ts->clip_ep_pos);
++    av_freep(&ts->clip_langs);
+ }
+ 
+ static int mpegts_read_close(AVFormatContext *s)
+@@ -3391,6 +3554,70 @@ static int64_t mpegts_get_dts(AVFormatContext *s, int stream_index,
+     return AV_NOPTS_VALUE;
+ }
+ 
++/* Returns the number of entry points at or before pts. */
++static int clip_ep_count(const MpegTSContext *ts, int64_t pts)
++{
++    int lo = 0, hi = ts->nb_clip_eps;
++
++    while (lo < hi) {
++        int mid = (lo + hi) / 2;
++        if (ts->clip_ep_pts[mid] <= pts)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    return lo;
++}
++
++/* Seeks by the clip's EP map if there is one, else lets the binary search do it. */
++static int mpegts_read_seek(AVFormatContext *s, int stream_index, int64_t timestamp, int flags)
++{
++    MpegTSContext *ts = s->priv_data;
++    AVStream *st = s->streams[stream_index];
++    const FFStream *sti = cffstream(st);
++    const char *reason = NULL;
++    int64_t pos;
++    int idx = 0;
++
++    if (!ts->nb_clip_eps) {
++        av_log(s, AV_LOG_VERBOSE, "Seeking by binary search\n");
++        return -1;
++    }
++
++    /* the entry points are random access points of this video stream only */
++    if (st->id != ts->clip_ep_pid || st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
++        (flags & AVSEEK_FLAG_FRAME))
++        reason = "not a time of the EP map's video stream";
++    /* wrap correction would move the timestamps out of the clip's PTS domain */
++    else if (sti->pts_wrap_reference != AV_NOPTS_VALUE &&
++             sti->pts_wrap_behavior != AV_PTS_WRAP_IGNORE &&
++             (sti->pts_wrap_behavior != AV_PTS_WRAP_ADD_OFFSET ||
++              ts->clip_ep_pts[0] < sti->pts_wrap_reference))
++        reason = "timestamps wrap";
++    else if (flags & AVSEEK_FLAG_BACKWARD) {
++        /* with the low 9 bits, the I frame is at most 511 after the entry */
++        idx = clip_ep_count(ts, timestamp - 511) - 1;
++        if (idx < 0)
++            reason = "before the first entry point";
++    } else {
++        idx = clip_ep_count(ts, timestamp - 1);
++        if (idx == ts->nb_clip_eps)
++            reason = "after the last entry point";
++    }
++    if (reason) {
++        av_log(s, AV_LOG_INFO, "Seeking by binary search, the clip's EP map does not apply: %s\n", reason);
++        return -1;
++    }
++
++    pos = ts->clip_ep_pos[idx] + ts->pos47_full % ts->raw_packet_size;
++    if (avio_seek(s->pb, pos, SEEK_SET) < 0)
++        return -1;
++    avpriv_update_cur_dts(s, st, ts->clip_ep_pts[idx]);
++    av_log(s, AV_LOG_INFO, "Seeking to %.3f s by the clip's EP map: I frame at %.3f s, byte %"PRId64"\n",
++           timestamp * av_q2d(st->time_base), ts->clip_ep_pts[idx] * av_q2d(st->time_base), pos);
++    return 0;
++}
++
+ /**************************************************************/
+ /* parsing functions - called from other demuxers such as RTP */
+ 
+@@ -3457,6 +3684,7 @@ const FFInputFormat ff_mpegts_demuxer = {
+     .read_header    = mpegts_read_header,
+     .read_packet    = mpegts_read_packet,
+     .read_close     = mpegts_read_close,
++    .read_seek      = mpegts_read_seek,
+     .read_timestamp = mpegts_get_dts,
+ };
+ 

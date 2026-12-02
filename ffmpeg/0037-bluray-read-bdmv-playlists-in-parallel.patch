@@ -1,0 +1,583 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: shplayer <shplayer@local>
+Date: Wed, 2 Dec 2026 00:00:00 +0800
+Subject: [PATCH] bluray: read the playlists of a BDMV directory in parallel
+
+diff --git a/libavformat/bdmvdec.c b/libavformat/bdmvdec.c
+--- a/libavformat/bdmvdec.c
++++ b/libavformat/bdmvdec.c
+@@ -614,6 +614,9 @@ static int bdmv_read_header(AVFormatContext *s)
+            c->ts_pb.bytes_read, (av_gettime_relative() - start) / 1000);
+ 
+ end:
++    /* libbluray reports an interrupted title listing as no titles */
++    if (ret < 0 && ff_check_interrupt(&s->interrupt_callback))
++        ret = AVERROR_EXIT;
+     bd_free_title_info(title);
+     return ret;
+ }
+diff --git a/libavformat/bluray_custom_fs.c b/libavformat/bluray_custom_fs.c
+--- a/libavformat/bluray_custom_fs.c
++++ b/libavformat/bluray_custom_fs.c
+@@ -22,11 +22,20 @@
+ #include "libavutil/avstring.h"
+ #include "libavutil/error.h"
+ #include "libavutil/mem.h"
++#include "libavutil/thread.h"
++#include "libavutil/time.h"
++#include "avio.h"
+ #include "lrucache.h"
+ #include "url.h"
+ #include <libbluray/bluray.h>
+ #include <libbluray/bluray-fs.h>
+ #include <memory.h>
++#ifdef _WIN32
++#include <windows.h>
++#include "libavutil/wchar_filename.h"
++#elif HAVE_DIRENT_H
++#include <dirent.h>
++#endif
+ 
+ #ifndef UDF_BLOCK_SIZE
+ #define UDF_BLOCK_SIZE 2048
+@@ -309,9 +318,16 @@ static int read_blocks(void *fs_handle, void *buf, int lba, int num_blocks)
+     return got;
+ }
+ 
++struct BDDirAccess;
++static void bddir_free(struct BDDirAccess *d);
++static struct bd_dir_s *bddir_open_dir(void *handle, const char *rel_path);
++
+ void destroy_bluray_custom_access(fs_access **p)
+ {
+-    if (p) {
++    if (p && *p && (*p)->open_dir == bddir_open_dir) {
++        bddir_free((*p)->fs_handle);
++        *p = NULL;
++    } else if (p) {
+         fs_access *access = *p;
+         if (access) {
+             ff_bluray_access *ba = access->fs_handle;
+@@ -562,6 +578,504 @@ static fs_access *create_bluray_custom_access(const char *url, AVDictionary **op
+     return NULL;
+ }
+ 
++// -------------------------------------------------------------------------------------------
++// local BDMV directories
++
++/* libbluray lists titles by parsing every playlist, one file at a time; over SMB a disc with
++ * hundreds of playlists takes from seconds to a minute. When libbluray lists the playlist
++ * directory, which it does only to list titles, the playlists are read in parallel, up to a
++ * total size, and then parsed from memory. Other files are read through AVIO. */
++
++#ifdef _WIN32
++#define BDDIR_SEP '\\'
++#else
++#define BDDIR_SEP '/'
++#endif
++#define BDDIR_READERS 8
++#define BDDIR_MAX_FILE_SIZE (1 << 20)
++#define BDDIR_MAX_TOTAL_SIZE (32 << 20)
++
++typedef struct BDDirFile {
++    char *name;
++    uint8_t *data;              /* NULL if not read, libbluray then opens the file */
++    int size;
++} BDDirFile;
++
++typedef struct BDDirAccess {
++    fs_access fs;
++    char *root;                 /* ends with a separator */
++    const AVIOInterruptCB *int_cb;
++    int listed;                 /* playlists listed and read */
++    BDDirFile *playlists;
++    int nb_playlists;
++#if HAVE_THREADS
++    pthread_mutex_t lock;
++#endif
++    int next;                   /* next playlist to read, under lock */
++    int64_t bytes;              /* under lock; read so far, libbluray opens the rest itself */
++    int abort;                  /* under lock; interrupted, the directory lists no playlists */
++} BDDirAccess;
++
++typedef struct BDDirList {
++    char **names;
++    int nb, pos;
++} BDDirList;
++
++typedef struct BDMemFile {
++    const uint8_t *data;
++    int64_t size, pos;
++} BDMemFile;
++
++static void bddir_free_names(char **names, int nb)
++{
++    for (int i = 0; i < nb; i++)
++        av_free(names[i]);
++    av_free(names);
++}
++
++/* Lists a directory without . and .. */
++static int bddir_list(const char *path, char ***names, int *nb)
++{
++    int ret = 0;
++
++    *names = NULL;
++    *nb    = 0;
++#ifdef _WIN32
++    {
++        WIN32_FIND_DATAW fd;
++        HANDLE find;
++        wchar_t *wpath = NULL, *pattern;
++        size_t len;
++
++        if ((ret = get_extended_win32_path(path, &wpath)) < 0)
++            return ret;
++        len     = wcslen(wpath);
++        pattern = av_malloc_array(len + 3, sizeof(*pattern));
++        if (!pattern) {
++            av_free(wpath);
++            return AVERROR(ENOMEM);
++        }
++        memcpy(pattern, wpath, len * sizeof(*pattern));
++        if (len && pattern[len - 1] != L'\\')
++            pattern[len++] = L'\\';
++        pattern[len++] = L'*';
++        pattern[len]   = 0;
++        find = FindFirstFileW(pattern, &fd);
++        av_free(pattern);
++        av_free(wpath);
++        if (find == INVALID_HANDLE_VALUE)
++            return AVERROR(ENOENT);
++        do {
++            char *name;
++            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L".."))
++                continue;
++            if (wchartoutf8(fd.cFileName, &name) < 0) {
++                ret = AVERROR(ENOMEM);
++                break;
++            }
++            if ((ret = av_dynarray_add_nofree(names, nb, name)) < 0) {
++                av_free(name);
++                break;
++            }
++        } while (FindNextFileW(find, &fd));
++        /* a share can fail in the middle, a partial list could pick another title */
++        if (ret >= 0 && GetLastError() != ERROR_NO_MORE_FILES)
++            ret = AVERROR(EIO);
++        FindClose(find);
++    }
++#elif HAVE_DIRENT_H
++    {
++        DIR *dir = opendir(path);
++        struct dirent *entry;
++
++        if (!dir)
++            return AVERROR(errno);
++        while ((entry = readdir(dir))) {
++            char *name;
++            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
++                continue;
++            if (!(name = av_strdup(entry->d_name))) {
++                ret = AVERROR(ENOMEM);
++                break;
++            }
++            if ((ret = av_dynarray_add_nofree(names, nb, name)) < 0) {
++                av_free(name);
++                break;
++            }
++        }
++        closedir(dir);
++    }
++#else
++    ret = AVERROR(ENOSYS);
++#endif
++    if (ret < 0) {
++        bddir_free_names(*names, *nb);
++        *names = NULL;
++        *nb    = 0;
++    }
++    return ret;
++}
++
++static void bdmem_close(BD_FILE_H *file)
++{
++    av_free(file->internal);
++    av_free(file);
++}
++
++static int64_t bdmem_seek(BD_FILE_H *file, int64_t offset, int32_t origin)
++{
++    BDMemFile *f = file->internal;
++    int64_t pos = origin == SEEK_SET ? offset :
++                  origin == SEEK_CUR ? f->pos + offset :
++                  origin == SEEK_END ? f->size + offset : -1;
++
++    return pos < 0 ? -1 : (f->pos = pos);
++}
++
++static int64_t bdmem_tell(BD_FILE_H *file)
++{
++    return ((BDMemFile *)file->internal)->pos;
++}
++
++static int bdmem_eof(BD_FILE_H *file)
++{
++    BDMemFile *f = file->internal;
++    return f->pos >= f->size;
++}
++
++static int64_t bdmem_read(BD_FILE_H *file, uint8_t *buf, int64_t size)
++{
++    BDMemFile *f = file->internal;
++    int64_t n = FFMIN(size, f->size - f->pos);
++
++    if (n <= 0)
++        return 0;
++    memcpy(buf, f->data + f->pos, n);
++    f->pos += n;
++    return n;
++}
++
++static int64_t bdfile_write(BD_FILE_H *file, const uint8_t *buf, int64_t size)
++{
++    return -1;
++}
++
++static void bdavio_close(BD_FILE_H *file)
++{
++    AVIOContext *pb = file->internal;
++    avio_closep(&pb);
++    av_free(file);
++}
++
++static int64_t bdavio_seek(BD_FILE_H *file, int64_t offset, int32_t origin)
++{
++    AVIOContext *pb = file->internal;
++
++    if (origin == SEEK_END) {
++        int64_t size = avio_size(pb);
++        if (size < 0)
++            return size;
++        offset += size;
++        origin  = SEEK_SET;
++    }
++    return avio_seek(pb, offset, origin);
++}
++
++static int64_t bdavio_tell(BD_FILE_H *file)
++{
++    return avio_tell(file->internal);
++}
++
++static int bdavio_eof(BD_FILE_H *file)
++{
++    return avio_feof(file->internal);
++}
++
++static int64_t bdavio_read(BD_FILE_H *file, uint8_t *buf, int64_t size)
++{
++    int ret = avio_read(file->internal, buf, (int)FFMIN(size, INT_MAX));
++    return ret == AVERROR_EOF ? 0 : ret;
++}
++
++static int bddir_read_file(const char *path, uint8_t **data, int *size)
++{
++    AVIOContext *pb = NULL;
++    int64_t len;
++    int ret = avio_open2(&pb, path, AVIO_FLAG_READ, NULL, NULL);
++
++    if (ret < 0)
++        return ret;
++    len = avio_size(pb);
++    if (len < 0 || len > BDDIR_MAX_FILE_SIZE)
++        ret = AVERROR(EINVAL);
++    else if (!(*data = av_malloc(len + 1)))
++        ret = AVERROR(ENOMEM);
++    else if ((ret = avio_read(pb, *data, len)) == len)
++        *size = ret;
++    else {
++        av_freep(data);
++        ret = ret < 0 ? ret : AVERROR(EIO);
++    }
++    avio_closep(&pb);
++    return ret;
++}
++
++/* Reads the next playlist, returns 0 when none is left or enough has been read. */
++static int bddir_read_next(BDDirAccess *d)
++{
++    BDDirFile *f = NULL;
++    char *path;
++
++#if HAVE_THREADS
++    pthread_mutex_lock(&d->lock);
++#endif
++    while (!f && !d->abort && d->bytes < BDDIR_MAX_TOTAL_SIZE && d->next < d->nb_playlists) {
++        BDDirFile *cur = &d->playlists[d->next++];
++        size_t len = strlen(cur->name);
++        /* libbluray parses only these */
++        if (len > 5 && !av_strcasecmp(cur->name + len - 5, ".mpls"))
++            f = cur;
++    }
++#if HAVE_THREADS
++    pthread_mutex_unlock(&d->lock);
++#endif
++    if (!f)
++        return 0;
++    /* a playlist that cannot be read here is opened by libbluray as usual */
++    if ((path = av_asprintf("%sBDMV%cPLAYLIST%c%s", d->root, BDDIR_SEP, BDDIR_SEP, f->name)))
++        bddir_read_file(path, &f->data, &f->size);
++    av_free(path);
++#if HAVE_THREADS
++    pthread_mutex_lock(&d->lock);
++#endif
++    d->bytes += f->size;
++#if HAVE_THREADS
++    pthread_mutex_unlock(&d->lock);
++#endif
++    return 1;
++}
++
++#if HAVE_THREADS
++static void *bddir_reader(void *opaque)
++{
++    while (bddir_read_next(opaque));
++    return NULL;
++}
++#endif
++
++/* Lists and reads the playlists. */
++static void bddir_read_playlists(BDDirAccess *d)
++{
++    int64_t start = av_gettime_relative();
++    char *dir = av_asprintf("%sBDMV%cPLAYLIST", d->root, BDDIR_SEP);
++    char **names = NULL;
++    int nb = 0, nb_threads = 0, interrupted = 0, nb_read = 0;
++#if HAVE_THREADS
++    pthread_t threads[BDDIR_READERS - 1];
++#endif
++
++    d->listed = 1;
++    if (!dir || bddir_list(dir, &names, &nb) < 0 || !nb ||
++        !(d->playlists = av_calloc(nb, sizeof(*d->playlists)))) {
++        av_free(dir);
++        bddir_free_names(names, nb);
++        return;
++    }
++    av_free(dir);
++    for (int i = 0; i < nb; i++)
++        d->playlists[i].name = names[i];
++    av_free(names);
++    d->nb_playlists = nb;
++
++#if HAVE_THREADS
++    while (nb_threads < FFMIN(BDDIR_READERS, nb) - 1 &&
++           !pthread_create(&threads[nb_threads], NULL, bddir_reader, d))
++        nb_threads++;
++#endif
++    /* this thread reads too and watches for interruption */
++    while (!(interrupted = ff_check_interrupt((AVIOInterruptCB *)d->int_cb)) && bddir_read_next(d));
++#if HAVE_THREADS
++    pthread_mutex_lock(&d->lock);
++#endif
++    d->abort = interrupted;
++#if HAVE_THREADS
++    pthread_mutex_unlock(&d->lock);
++    for (int i = 0; i < nb_threads; i++)
++        pthread_join(threads[i], NULL);
++#endif
++    if (interrupted) {
++        av_log(NULL, AV_LOG_WARNING, "[bluray] reading playlists interrupted\n");
++        return;
++    }
++    for (int i = 0; i < nb; i++)
++        nb_read += !!d->playlists[i].data;
++    av_log(NULL, AV_LOG_VERBOSE, "[bluray] read %d of %d playlists with %d threads in %"PRId64" ms\n",
++           nb_read, nb, nb_threads + 1, (av_gettime_relative() - start) / 1000);
++}
++
++/* Returns the file name after BDMV/PLAYLIST/, or the empty string for the directory itself. */
++static const char *bddir_playlist_name(const char *rel_path)
++{
++#define IS_SEP(c) ((c) == '/' || (c) == '\\')
++    if (av_strncasecmp(rel_path, "BDMV", 4) || !IS_SEP(rel_path[4]) ||
++        av_strncasecmp(rel_path + 5, "PLAYLIST", 8))
++        return NULL;
++    if (!rel_path[13])
++        return rel_path + 13;
++    return IS_SEP(rel_path[13]) ? rel_path + 14 : NULL;
++#undef IS_SEP
++}
++
++static void bdlist_close(BD_DIR_H *dir)
++{
++    BDDirList *list = dir->internal;
++    bddir_free_names(list->names, list->nb);
++    av_free(list);
++    av_free(dir);
++}
++
++static int bdlist_read(BD_DIR_H *dir, BD_DIRENT *entry)
++{
++    BDDirList *list = dir->internal;
++
++    if (list->pos >= list->nb)
++        return 1;
++    av_strlcpy(entry->d_name, list->names[list->pos++], sizeof(entry->d_name));
++    return 0;
++}
++
++static struct bd_dir_s *bddir_open_dir(void *handle, const char *rel_path)
++{
++    BDDirAccess *d = handle;
++    const char *name = bddir_playlist_name(rel_path);
++    BDDirList *list = av_mallocz(sizeof(*list));
++    BD_DIR_H *dir = av_mallocz(sizeof(*dir));
++    int ret = 0;
++
++    if (!list || !dir)
++        goto fail;
++    if (name && !*name) {
++        if (!d->listed)
++            bddir_read_playlists(d);
++        for (int i = 0; !d->abort && i < d->nb_playlists; i++) {
++            char *copy = av_strdup(d->playlists[i].name);
++            if (!copy || (ret = av_dynarray_add_nofree(&list->names, &list->nb, copy)) < 0) {
++                av_free(copy);
++                goto fail;
++            }
++        }
++    } else {
++        char *path = av_asprintf("%s%s", d->root, rel_path);
++        ret = path ? bddir_list(path, &list->names, &list->nb) : AVERROR(ENOMEM);
++        av_free(path);
++        if (ret < 0)
++            goto fail;
++    }
++    dir->internal = list;
++    dir->close    = bdlist_close;
++    dir->read     = bdlist_read;
++    return dir;
++
++fail:
++    if (list)
++        bddir_free_names(list->names, list->nb);
++    av_free(list);
++    av_free(dir);
++    return NULL;
++}
++
++static struct bd_file_s *bddir_open_file(void *handle, const char *rel_path)
++{
++    BDDirAccess *d = handle;
++    const char *name = bddir_playlist_name(rel_path);
++    BD_FILE_H *file = av_mallocz(sizeof(*file));
++    AVIOContext *pb = NULL;
++    char *path;
++
++    if (!file)
++        return NULL;
++    for (int i = 0; name && *name && i < d->nb_playlists; i++) {
++        BDMemFile *f;
++        if (!d->playlists[i].data || av_strcasecmp(d->playlists[i].name, name))
++            continue;
++        if (!(f = av_mallocz(sizeof(*f)))) {
++            av_free(file);
++            return NULL;
++        }
++        f->data        = d->playlists[i].data;
++        f->size        = d->playlists[i].size;
++        file->internal = f;
++        file->close    = bdmem_close;
++        file->seek     = bdmem_seek;
++        file->tell     = bdmem_tell;
++        file->eof      = bdmem_eof;
++        file->read     = bdmem_read;
++        file->write    = bdfile_write;
++        return file;
++    }
++
++    /* libbluray goes on opening the playlists not read in memory one by one */
++    if (ff_check_interrupt((AVIOInterruptCB *)d->int_cb)) {
++        av_free(file);
++        return NULL;
++    }
++    path = av_asprintf("%s%s", d->root, rel_path);
++    if (!path || avio_open2(&pb, path, AVIO_FLAG_READ, d->int_cb, NULL) < 0) {
++        av_free(path);
++        av_free(file);
++        return NULL;
++    }
++    av_free(path);
++    file->internal = pb;
++    file->close    = bdavio_close;
++    file->seek     = bdavio_seek;
++    file->tell     = bdavio_tell;
++    file->eof      = bdavio_eof;
++    file->read     = bdavio_read;
++    file->write    = bdfile_write;
++    return file;
++}
++
++static void bddir_free(BDDirAccess *d)
++{
++    for (int i = 0; i < d->nb_playlists; i++) {
++        av_free(d->playlists[i].name);
++        av_free(d->playlists[i].data);
++    }
++    av_free(d->playlists);
++    av_free(d->root);
++#if HAVE_THREADS
++    pthread_mutex_destroy(&d->lock);
++#endif
++    av_free(d);
++}
++
++/* libbluray uses this only if the path is a directory, an image has its own access. */
++static fs_access *bddir_create_access(const char *path, const AVIOInterruptCB *int_cb)
++{
++    BDDirAccess *d = av_mallocz(sizeof(*d));
++    size_t len = strlen(path);
++
++    if (!d)
++        return NULL;
++    d->root = len && (path[len - 1] == '/' || path[len - 1] == '\\') ?
++              av_strdup(path) : av_asprintf("%s%c", path, BDDIR_SEP);
++#if HAVE_THREADS
++    if (d->root && pthread_mutex_init(&d->lock, NULL)) {
++        av_freep(&d->root);
++    }
++#endif
++    if (!d->root) {
++        av_free(d);
++        return NULL;
++    }
++    d->int_cb       = int_cb;
++    d->fs.fs_handle = d;
++    d->fs.open_dir  = bddir_open_dir;
++    d->fs.open_file = bddir_open_file;
++    return &d->fs;
++}
++
+ int ff_bluray_open(const char *path, AVDictionary **options, const AVIOInterruptCB *int_cb,
+                    struct bluray **bd, fs_access **access)
+ {
+@@ -575,14 +1089,15 @@ int ff_bluray_open(const char *path, AVDictionary **options, const AVIOInterrupt
+                           (path[0] == '\\' && path[1] == '\\')));
+     int cancelled;
+ 
+-    *access = NULL;
+     // file protocol can't handle AVIO_FLAG_DIRECT flag, so local file not create custom access
+     if (!is_local_file) {
+         *access = create_bluray_custom_access(path, options, int_cb);
++    } else if (!(*access = bddir_create_access(path, int_cb))) {
++        return AVERROR(ENOMEM);
+     }
+ 
+     *bd = bd_open_fs(path, NULL, *access);
+-    cancelled = is_bluray_custom_access_cancelled(*access);
++    cancelled = !is_local_file && is_bluray_custom_access_cancelled(*access);
+     if (*bd && !cancelled) {
+         return 0;
+     }
