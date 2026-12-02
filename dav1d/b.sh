@@ -68,7 +68,7 @@ do
     echo "Target:" ${archs[i]}
 
     export ARCH=${archs[i]}
-    export PATH="${TOOLCHAIN}/bin:${PATH}"
+    export PATH="${DEPENDSPATH}/bin:${TOOLCHAIN}/bin:${PATH}"
 
     set_msvc_arch_env "${archs[i]}"
     echo "INCLUDE:$INCLUDE"
