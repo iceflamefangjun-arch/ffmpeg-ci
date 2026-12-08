@@ -1,0 +1,85 @@
+--- a/libavcodec/qsv.c
++++ b/libavcodec/qsv.c
+@@ -595,6 +595,65 @@
+     return AVERROR_UNKNOWN;
+ }
+ 
++#if CONFIG_D3D11VA
++/* In low-latency mode the dispatcher loads the first Intel runtime it finds
++ * (oneVPL in the driver store, else Media SDK) instead of loading and querying
++ * every runtime on every adapter, which made each session about 1.5 s slower to
++ * create than with the Media SDK dispatcher (i7-1185G7).  The dispatcher takes
++ * this mode only when all of these properties are set, ImplName "mfx-gen"
++ * included (it still falls back to Media SDK), and only when MFXCreateSession
++ * is not preceded by MFXEnumImplementations. */
++static int qsv_create_low_latency_session(mfxVersion *pver, mfxSession *psession,
++                                          void **ploader)
++{
++    static const struct {
++        const char *name;
++        mfxU32 value;
++    } props[] = {
++        { "mfxImplDescription.Impl",             MFX_IMPL_TYPE_HARDWARE   },
++        { "mfxImplDescription.VendorID",         0x8086                   },
++        { "mfxImplDescription.AccelerationMode", MFX_ACCEL_MODE_VIA_D3D11 },
++    };
++    mfxLoader loader = MFXLoad();
++    mfxSession session = NULL;
++    mfxVariant var = {0};
++    mfxConfig cfg;
++
++    if (!loader)
++        return AVERROR_UNKNOWN;
++    cfg = MFXCreateConfig(loader);
++    if (!cfg)
++        goto fail;
++
++    var.Type = MFX_VARIANT_TYPE_U32;
++    for (int i = 0; i < FF_ARRAY_ELEMS(props); i++) {
++        var.Data.U32 = props[i].value;
++        if (MFXSetConfigFilterProperty(cfg, (const mfxU8 *)props[i].name, var) != MFX_ERR_NONE)
++            goto fail;
++    }
++    var.Data.U32 = pver->Version;
++    if (MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.ApiVersion.Version",
++                                   var) != MFX_ERR_NONE)
++        goto fail;
++    var.Type = MFX_VARIANT_TYPE_PTR;
++    var.Data.Ptr = (mfxHDL)"mfx-gen";
++    if (MFXSetConfigFilterProperty(cfg, (const mfxU8 *)"mfxImplDescription.ImplName",
++                                   var) != MFX_ERR_NONE)
++        goto fail;
++
++    if (MFXCreateSession(loader, 0, &session) != MFX_ERR_NONE)
++        goto fail;
++
++    *psession = session;
++    *ploader  = loader;
++    return 0;
++
++fail:
++    MFXUnload(loader);
++    return AVERROR_UNKNOWN;
++}
++#endif
++
+ static int qsv_create_mfx_session(AVCodecContext *avctx,
+                                   mfxIMPL implementation,
+                                   mfxVersion *pver,
+@@ -606,6 +665,16 @@
+ 
+     /* Don't create a new MFX loader if the input loader is valid */
+     if (*ploader == NULL) {
++#if CONFIG_D3D11VA
++        if (implementation != MFX_IMPL_SOFTWARE) {
++            if (!qsv_create_low_latency_session(pver, psession, ploader)) {
++                av_log(avctx, AV_LOG_VERBOSE,
++                       "Created MFX session with the oneVPL low-latency dispatcher\n");
++                return 0;
++            }
++            av_log(avctx, AV_LOG_VERBOSE, "oneVPL low-latency dispatcher failed\n");
++        }
++#endif
+         av_log(avctx, AV_LOG_VERBOSE,
+                "Use Intel(R) oneVPL to create MFX session, the required "
+                "implementation version is %d.%d\n",
