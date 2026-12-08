@@ -100,8 +100,9 @@ run_required_step "zlib" "b-live.sh"
 
 run_required_step "x264" "b-live.sh"
 run_required_step "fdk-aac" "b-live.sh"
-run_required_step "libmfx" "b-live.sh"
+run_required_step "libvpl" "b-live.sh"
 run_required_step "ffnvcodec" "b-live.sh"
+run_required_step "amf" "b-live.sh"
 
 if [ ! -d "ffmpeg" ]; then
   echo "Required dependency directory missing: ffmpeg" >&2

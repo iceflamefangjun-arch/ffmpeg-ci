@@ -8,7 +8,7 @@
 ## Big picture
 - `build-all.sh` is the player FFmpeg build entry point.
 - `build-all-live.sh` is the live FFmpeg build entry point.
-- Dependency build scripts live in top-level directories such as `ffmpeg/`, `json-c/`, `pthread-win32/`, `zlib/`, `x264/`, `fdk-aac/`, and `ffnvcodec/`.
+- Dependency build scripts live in top-level directories such as `ffmpeg/`, `json-c/`, `pthread-win32/`, `zlib/`, `x264/`, `fdk-aac/`, `libvpl/`, `ffnvcodec/`, and `amf/`.
 - Shared environment defaults live in `env_config.sh`; CI injects MSVC, Windows SDK, dependency cache, and LLVM paths explicitly.
 - Generated FFmpeg packages are written to the repository root as `ffmpeg-7.1.1-*.zip` or `ffmpeg-live-7.1.1-*.zip`.
 

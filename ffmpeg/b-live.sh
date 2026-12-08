@@ -294,7 +294,6 @@ do
     ffmpeg_live_zlib_flag="--disable-zlib"
     ffmpeg_live_libx264_flag="--disable-libx264"
     ffmpeg_live_libfdk_aac_flag="--disable-libfdk-aac"
-    ffmpeg_live_libmfx_flag="--disable-libmfx"
     ffmpeg_live_mediafoundation_flag="--enable-mediafoundation"
     ffmpeg_live_optional_cppflags=
     ffmpeg_live_optional_lib_path=
@@ -318,10 +317,13 @@ do
         echo "Missing json-c output for ${ARCH} (${BUILD}). Build it first." >&2
         exit 1
     }
+    libvpl_dep_root=$(resolve_dep_output_dir "libvpl" "${BUILD}" "${ARCH}") || {
+        echo "Missing libvpl output for ${ARCH} (${BUILD}). Build it first." >&2
+        exit 1
+    }
     zlib_dep_root=$(resolve_dep_output_dir "zlib" "${BUILD}" "${ARCH}" 2>/dev/null || true)
     x264_dep_root=$(resolve_dep_output_dir "x264" "${BUILD}" "${ARCH}" 2>/dev/null || true)
     fdk_aac_dep_root=$(resolve_dep_output_dir "fdk-aac" "${BUILD}" "${ARCH}" 2>/dev/null || true)
-    libmfx_dep_root=$(resolve_dep_output_dir "libmfx" "${BUILD}" "${ARCH}" 2>/dev/null || true)
 
     pthread_include_dir="${pthread_dep_root}/include"
     pthread_lib_file="${pthread_dep_root}/lib/pthreadVC3.lib"
@@ -330,7 +332,6 @@ do
     zlib_pc_dir=
     x264_pc_dir=
     fdk_aac_pc_dir=
-    libmfx_pc_dir=
     if [ -n "${zlib_dep_root}" ]; then
         zlib_pc_dir="${zlib_dep_root}/lib/pkgconfig"
     fi
@@ -340,11 +341,10 @@ do
     if [ -n "${fdk_aac_dep_root}" ]; then
         fdk_aac_pc_dir="${fdk_aac_dep_root}/lib/pkgconfig"
     fi
-    if [ -n "${libmfx_dep_root}" ]; then
-        libmfx_pc_dir="${libmfx_dep_root}/lib/pkgconfig"
-    fi
     ffnvcodec_pc_dir="${CURRENTPATH}/../ffnvcodec/output/lib/pkgconfig"
     ffnvcodec_include_dir="${CURRENTPATH}/../ffnvcodec/output/include"
+    libvpl_pc_dir="${libvpl_dep_root}/lib/pkgconfig"
+    amf_include_dir="${CURRENTPATH}/../amf/output/include"
 
     if [ ! -d "${pthread_include_dir}" ] || [ ! -f "${pthread_lib_file}" ]; then
         echo "pthread-win32 include or library missing for ${ARCH}." >&2
@@ -388,7 +388,7 @@ do
     export PKG_CONFIG_LIBDIR=
     append_pkg_config_dir "${x264_pc_dir}"
     append_pkg_config_dir "${fdk_aac_pc_dir}"
-    append_pkg_config_dir "${libmfx_pc_dir}"
+    append_pkg_config_dir "${libvpl_pc_dir}"
     append_pkg_config_dir "${zlib_pc_dir}"
     append_pkg_config_dir "${ffnvcodec_pc_dir}"
 
@@ -429,19 +429,15 @@ do
         echo "fdk-aac metadata missing or incomplete for ${ARCH}: using native AAC encoder only."
     fi
 
-    if pkg_module_ready "${libmfx_pc_dir}" "libmfx >= 1.28 libmfx < 2.0"; then
-        ffmpeg_live_libmfx_flag="--enable-libmfx"
-        ffmpeg_live_encoder_flags="${ffmpeg_live_encoder_flags} --enable-encoder=h264_qsv --enable-encoder=hevc_qsv"
-        ffmpeg_live_video_encoder_ready=1
-    else
-        echo "libmfx metadata missing/incompatible (<1.28 or >=2.0) for ${ARCH}: disabling QSV encoders."
-    fi
-
-    # NVENC is mandatory: --enable-nvenc makes configure fail if ffnvcodec is unusable.
+    # NVENC, QSV and AMF are mandatory: --enable-nvenc, --enable-libvpl and
+    # --enable-amf make configure fail if ffnvcodec, libvpl or the AMF headers
+    # are unusable.
     ffmpeg_live_encoder_flags="${ffmpeg_live_encoder_flags} --enable-encoder=h264_nvenc --enable-encoder=hevc_nvenc"
+    ffmpeg_live_encoder_flags="${ffmpeg_live_encoder_flags} --enable-encoder=h264_qsv --enable-encoder=hevc_qsv"
+    ffmpeg_live_encoder_flags="${ffmpeg_live_encoder_flags} --enable-encoder=h264_amf"
 
     # Media Foundation encoders are always available on Windows target
-    ffmpeg_live_encoder_flags="${ffmpeg_live_encoder_flags} --enable-encoder=h264_mf --enable-encoder=hevc_mf --enable-encoder=aac_mf"
+    ffmpeg_live_encoder_flags="${ffmpeg_live_encoder_flags} --enable-encoder=h264_mf --enable-encoder=hevc_mf"
     ffmpeg_live_video_encoder_ready=1
 
     if [ ${ffmpeg_live_video_encoder_ready} -eq 0 ]; then
@@ -466,6 +462,11 @@ do
         export CFLAGS="${CFLAGS} -I${ffnvcodec_include_dir}"
         export CPPFLAGS="${CPPFLAGS} -I${ffnvcodec_include_dir}"
     fi
+
+    # AMF is header-only (configure looks for AMF/core/Version.h); the
+    # runtime comes with the AMD driver.
+    export CFLAGS="${CFLAGS} -I${amf_include_dir}"
+    export CPPFLAGS="${CPPFLAGS} -I${amf_include_dir}"
 
     if [ -n "${ffmpeg_live_optional_lib_path}" ]; then
         append_msvc_lib_path "${ffmpeg_live_optional_lib_path}"
@@ -494,7 +495,6 @@ do
         --${is_ffmpeg_debug}                \
         ${ffmpeg_lto_flag}                  \
         --enable-pic                        \
-        --enable-neon                       \
         --enable-asm                        \
         ${ffmpeg_x86asm_flag}              \
         --disable-static                    \
@@ -549,8 +549,9 @@ do
         ${ffmpeg_live_openssl_flag}         \
         ${ffmpeg_live_libx264_flag}         \
         ${ffmpeg_live_libfdk_aac_flag}      \
-        ${ffmpeg_live_libmfx_flag}          \
+        --enable-libvpl                     \
         --enable-nvenc                      \
+        --enable-amf                        \
         --extra-libs="${LIBS}"              \
         --extra-cflags="${CFLAGS}"          \
         --extra-ldflags="${LDFLAGS}"        \
