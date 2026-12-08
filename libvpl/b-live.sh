@@ -97,7 +97,10 @@ do
 
     # The runtime library (/MT, /MD or /MDd) comes from CFLAGS, so CMake must
     # not add its own: hence the empty CMAKE_MSVC_RUNTIME_LIBRARY and the
-    # replaced Release flags.
+    # replaced Release flags.  INSTALL_LIB only installs the shared dispatcher
+    # DLL and the MSVC runtime DLLs via InstallRequiredSystemLibraries, whose
+    # VS_<n>_DIR host queries fail under MSYS2's CMake; the static library,
+    # headers and vpl.pc are installed by INSTALL_DEV.
     run_cmake_configure "-DCMAKE_INSTALL_PREFIX=${WSLPREFIX}" \
           "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}" "-DCMAKE_INSTALL_LIBDIR=lib" \
           "-DCMAKE_SYSTEM_NAME=Windows" "-DCMAKE_MSVC_RUNTIME_LIBRARY=" \
@@ -109,7 +112,7 @@ do
           "-DCMAKE_C_COMPILER=$(cmake_tool_path "${CC}")" \
           "-DCMAKE_CXX_COMPILER=$(cmake_tool_path "${CXX}")" \
           "-DCMAKE_C_FLAGS_RELEASE=/Ob2" "-DCMAKE_CXX_FLAGS_RELEASE=/Ob2" \
-          "-DBUILD_SHARED_LIBS=OFF" "-DBUILD_TESTS=OFF" \
+          "-DBUILD_SHARED_LIBS=OFF" "-DBUILD_TESTS=OFF" "-DINSTALL_LIB=OFF" \
           "-DBUILD_EXAMPLES=OFF" "-DINSTALL_EXAMPLES=OFF" \
           "-DCMAKE_VERBOSE_MAKEFILE=ON" "${SRC_DIR}" || exit
 
